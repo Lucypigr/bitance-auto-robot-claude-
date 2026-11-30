@@ -132,3 +132,88 @@ test('合成大週期 K 線：OHLCV 正確、只到目前這一根、最後一�
   assert.equal(after[2].h, 9999);
   assert.equal(s.bucketOf(11, 4 * H), 8 * H);
 });
+
+test('持倉中改停損價：下一根開盤才生效；移到成本價後回落就保本出場', () => {
+  const s = session([[100, 101, 99, 100], [100, 106, 100, 105], [105, 106, 104, 105], [105, 105, 98, 99], ...flat(99, 3)]);
+  s.place({ dir: 'long', margin: 100, lev: 1, sl: 5 });
+  s.step(1); // 進場 100，停損 95
+  s.step(1); // 收 105
+  assert.equal(s.status().open.slPrice, 95);
+  s.breakeven();
+  assert.equal(s.status().open.slNext, 100, '已送出、下一根生效');
+  assert.equal(s.status().open.slPrice, 95);
+  s.step(1); // 新停損 100 生效
+  assert.equal(s.status().open.slPrice, 100);
+  s.step(1); // 最低 98 → 在 100 停損
+  assert.equal(s.trades.length, 1);
+  near(s.trades[0].exitPrice, 100);
+  near(s.trades[0].pnl, 0);
+  assert.throws(() => s.modify({ slPrice: 120 }), /沒有可以調整/);
+});
+
+test('停損價方向不合理會擋下；停利價可以中途設定並觸發', () => {
+  const s = session([[100, 101, 99, 100], [100, 102, 99, 101], [101, 108, 101, 107], ...flat(107, 3)]);
+  s.place({ dir: 'long', margin: 100, lev: 1 });
+  s.step(2);
+  assert.throws(() => s.modify({ slPrice: 105 }), /低於目前價格/);
+  assert.throws(() => s.modify({ tpPrice: 90 }), /高於目前價格/);
+  s.modify({ tpPrice: 106 });
+  s.step(1);
+  assert.equal(s.trades[0].reason, 'tp');
+  near(s.trades[0].exitPrice, 106);
+});
+
+test('減倉一半、加碼：下一根開盤市價成交，損益與數量正確', () => {
+  const s = session([[100, 101, 99, 100], [100, 101, 99, 100], [110, 111, 109, 110], [120, 121, 119, 120], ...flat(120, 3)]);
+  s.place({ dir: 'long', margin: 100, lev: 1 }); // 1 單位
+  s.step(2); // 進場 100，收 100
+  s.add(100); // 下一根 110 加碼 100/110 單位
+  s.step(1);
+  const o = s.status().open;
+  near(o.qty, 1 + 100 / 110);
+  near(o.avgPrice, 200 / (1 + 100 / 110));
+  s.reduce(0.5);
+  s.step(1); // 120 減一半
+  near(s.status().open.qty, (1 + 100 / 110) / 2);
+  s.close(); s.step(1);
+  near(s.trades[0].pnl, (1 + 100 / 110) * 120 - 200);
+  assert.throws(() => s.add(-1), /加碼金額/);
+});
+
+test('反手：下一根開盤先平多、同時開空', () => {
+  const s = session([[100, 101, 99, 100], [100, 101, 99, 100], [110, 111, 109, 110], [100, 101, 99, 100], ...flat(100, 3)]);
+  s.place({ dir: 'long', margin: 100, lev: 1 });
+  s.step(2);
+  s.reverse();
+  assert.equal(s.status().open.reversing, true);
+  s.step(1, { stopOnExit: false }); // 110 平多、開空
+  assert.equal(s.trades.length, 1);
+  near(s.trades[0].pnl, 10);
+  assert.equal(s.status().open.dir, -1);
+  near(s.status().open.entryPrice, 110);
+  s.step(1); // 收 100
+  near(s.status().open.pnl, (100 / 110) * 10 + 0, 1e-6);
+});
+
+test('快轉（揭曉）的結果和一根一根播放完全一樣（含淨值曲線）', () => {
+  const tail = [];
+  let p = 100;
+  for (let i = 0; i < 300; i++) { const o = p; p *= 1 + Math.sin(i * 1.3) * 0.01; tail.push([o, Math.max(o, p) * 1.004, Math.min(o, p) * 0.996, p]); }
+  const C1 = { fee: 0.0005, slippage: 0.0003, mmr: 0.005 };
+  const mk = () => { const s = session(tail, { costs: C1 }); s.place({ dir: 'long', margin: 300, lev: 3, sl: 6, tp: 0 }); s.step(5); s.modify({ tpPrice: s.S.c[s.cursor] * 1.05 }); return s; };
+  const a = mk(); const b = mk();
+  while (!a.done) a.step(1, { stopOnExit: false });
+  b.reveal();
+  assert.equal(b.trades.length, a.trades.length);
+  near(b.cash, a.cash, 1e-9);
+  assert.equal(b.eq.length, a.eq.length);
+  for (let k = 0; k < a.eq.length; k++) near(b.eq[k], a.eq[k], 1e-9);
+});
+
+test('還在虧損時按保本會提醒，不會送出', () => {
+  const s = session([[100, 101, 99, 100], [100, 101, 95, 96], ...flat(96, 3)]);
+  s.place({ dir: 'long', margin: 100, lev: 1 });
+  s.step(2);
+  assert.throws(() => s.breakeven(), /還沒有浮盈/);
+  assert.equal(s.status().open.queued.length, 0);
+});

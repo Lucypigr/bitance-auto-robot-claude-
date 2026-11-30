@@ -16,7 +16,7 @@ import { regimeOverview, regimeMultiTf, tradesByRegime, validateRegimeParams, RE
 import { scanEdges } from '../core/edgescan.js';
 import { ReplaySession, replayStart } from '../core/replay.js';
 import { createReplayUI } from './replay-ui.js';
-import { Arena, BOTS, arenaStart, ARENA_LENGTHS } from '../core/arena.js';
+import { Arena, BOTS, arenaStart, arenaBars, ARENA_DURATIONS } from '../core/arena.js';
 import { fmtMoney, fmtPct } from './format.js';
 import { initTutorial } from './tutorial.js';
 import { createLibrary, downloadText, toast } from './library-ui.js';
@@ -889,16 +889,25 @@ function buildTab(name) {
 // ---------------- 模擬下單 ----------------
 function renderArenaPane() {
   fillSymbolSelect($('ar-symbol'));
-  for (const o of $('ar-offset').options) o.disabled = isTw() && o.value !== 'random' && ['12h', '1d', '3d'].includes(o.value);
-  if ($('ar-offset').selectedOptions[0] && $('ar-offset').selectedOptions[0].disabled) $('ar-offset').value = 'random';
-  if (!$('ar-bots').children.length) $('ar-bots').innerHTML = BOTS.map((b) => `<label class="check" title="${esc(b.desc)}"><input type="checkbox" name="ar-bot" value="${b.key}" checked> ${b.avatar} ${esc(b.name)}<span class="muted small">（${esc(b.style)}）</span></label>`).join('');
+  for (const o of $('ar-dur').options) o.disabled = isTw() && ['1d', '3d'].includes(o.value);
+  if ($('ar-dur').selectedOptions[0] && $('ar-dur').selectedOptions[0].disabled) $('ar-dur').value = '1m';
+  if (!$('ar-bots').children.length) $('ar-bots').innerHTML = BOTS.map((b) => `<label class="check" title="${esc(b.desc)}"><input type="checkbox" name="ar-bot" value="${b.key}" checked> ${b.avatar} ${esc(b.name)} <span class="tag">${esc(b.level)}</span><span class="muted small">（${esc(b.style)}）</span></label>`).join('');
+  arenaHint();
+}
+function arenaHint() {
+  const d = ARENA_DURATIONS.find((x) => x.key === $('ar-dur').value);
+  if (!d) return;
+  const bars = isTw() ? d.tw : Math.round(d.ms / TF_MS[state.baseTf]);
+  $('ar-hint').textContent = isTw()
+    ? `台股用日 K：${d.label}約 ${bars} 個交易日。`
+    : `目前執行週期 ${TF_LABEL[state.baseTf]}：${d.label}約 ${bars} 根 K 線${bars > 9000 ? '（太多，請把執行週期調大）' : bars < 6 ? '（太少，請把執行週期調小）' : ''}。`;
 }
 async function startArena() {
   showError('');
   const sym = $('ar-symbol').value;
-  const offset = $('ar-offset').value;
+  const startKey = $('ar-start').value;
   const capital = Number($('ar-capital').value);
-  const len = ARENA_LENGTHS.find((x) => x.key === $('ar-length').value) || ARENA_LENGTHS[1];
+  const durKey = $('ar-dur').value;
   const bots = readChecks('ar-bot');
   if (!sym) { showError(isTw() ? '請先在步驟 1 選擇股票' : '請先在步驟 1 選擇幣種'); return; }
   if (!(capital >= 10)) { showError('模擬資金至少 10'); return; }
@@ -910,17 +919,18 @@ async function startArena() {
     const ds = d.ds;
     const si = ds.symbols.findIndex((S) => S.symbol === sym);
     if (si < 0) throw new Error('找不到這個標的的資料，請重新載入');
-    const start = arenaStart(ds, si, offset, len.bars);
-    const arena = new Arena({ ds, si, start, capital, costs: readCosts(), bars: len.bars, bots });
+    const bars = arenaBars(ds, durKey);
+    const start = arenaStart(ds, si, startKey, bars);
+    const arena = new Arena({ ds, si, start, capital, costs: readCosts(), bars, bots });
     showResultShell();
     state.view = null; state.searchResult = null; state.wf = null;
     destroyAll();
     for (const id of ['r-champions', 'r-verdict', 'r-compare', 'r-symbols', 'r-diag', 'r-actions']) $(id).hidden = true;
     document.querySelector('.card.charts').hidden = true;
-    $('r-title').innerHTML = `<div><h2>對戰 AI（K 線回放）</h2><div class="muted small">${costsNote(readCosts())}　${marketName()}　執行週期 ${TF_LABEL[ds.baseTf]}　本局 ${arena.user.end - start} 根</div></div>`;
+    $('r-title').innerHTML = `<div><h2>對戰 AI（K 線回放）</h2><div class="muted small">${costsNote(readCosts())}　${marketName()}　執行週期 ${TF_LABEL[ds.baseTf]}　比賽期間 ${esc(ARENA_DURATIONS.find((x) => x.key === durKey).label)}（${bars} 根）　以期間報酬率評勝負</div></div>`;
     $('r-arena').hidden = false;
     if (!arenaUI) arenaUI = createReplayUI({ el: $('r-arena'), toast, onAgain: startArena });
-    arenaUI.mount(arena.user, { random: offset === 'random', arena });
+    arenaUI.mount(arena.user, { random: startKey === 'random', arena });
   } catch (e) {
     if (e.kind !== 'abort') showError(e.message || String(e));
     $('load-progress').hidden = true;
@@ -1201,6 +1211,7 @@ function bind() {
   $('btn-scan').addEventListener('click', runScan);
   $('btn-replay').addEventListener('click', startReplay);
   $('btn-arena').addEventListener('click', startArena);
+  $('ar-dur').addEventListener('change', arenaHint);
   checkboxGroup($('st-h'), [1, 4, 12, 24, 48], [1, 4, 12, 24, 48], 'st-h');
   $('r-study').addEventListener('click', (e) => {
     const b = e.target.closest('[data-scan-build]');

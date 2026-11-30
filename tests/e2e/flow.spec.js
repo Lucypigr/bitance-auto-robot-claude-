@@ -912,39 +912,68 @@ test('模擬下單：回到半天前、下單、一根一根播放看損益、�
   await expect(box.getByTestId('rp-time')).toContainText('隨機模式');
 });
 
-test('對戰 AI：和 5 位 AI 同場比賽、即時排名與 AI 動態、揭曉後顯示名次與戰績', async ({ page }) => {
+test('對戰 AI：當沖一天、即時排名、臨場調整（保本／減倉／反手）、自動交易換策略、揭曉後以期間報酬排名與戰績', async ({ page }) => {
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
   await page.goto('/index.html');
   await page.locator('#tab-arena').click();
   await expect(page.locator('#pane-arena')).toBeVisible();
-  await expect(page.locator('input[name="ar-bot"]')).toHaveCount(5);
+  await expect(page.locator('input[name="ar-bot"]')).toHaveCount(7);
+  await expect(page.locator('#ar-hint')).toContainText('24 根');
+  await page.selectOption('#ar-dur', '1m');
+  await expect(page.locator('#ar-hint')).toContainText('720 根');
+  await page.selectOption('#ar-dur', '1d');
   // 至少要選一位對手
   for (const c of await page.locator('input[name="ar-bot"]').all()) await c.uncheck();
   await page.locator('#btn-arena').click();
   await expect(page.locator('#run-error')).toContainText('至少選一位');
   for (const c of await page.locator('input[name="ar-bot"]').all()) await c.check();
-  await page.selectOption('#ar-offset', '12h');
+  await page.selectOption('#ar-start', 'latest');
   await page.locator('#btn-arena').click();
   const box = page.getByTestId('arena');
   await expect(box).toBeVisible({ timeout: 60000 });
   await expect(box.locator('h2')).toContainText('對戰 AI');
   const board = box.getByTestId('arena-board');
-  await expect(board.locator('tbody tr')).toHaveCount(6);
+  await expect(board.locator('tbody tr')).toHaveCount(8);
   await expect(board.locator('tr.me')).toContainText('你');
-  await expect(board.locator('svg.race polyline')).toHaveCount(6);
+  await expect(board.locator('svg.race polyline')).toHaveCount(8);
+  await expect(board).toContainText('共 1 天');
   await expect(box.getByTestId('arena-feed')).toContainText('抱緊阿婆'); // 第一根就買進
-  // 你也下一單，播放
+  // 你下一單、播放；持倉中臨場調整
   await box.locator('#rp-margin').fill('300');
+  await box.locator('#rp-lev').fill('2');
   await box.locator('[data-rp="place"]').click();
   await box.locator('[data-rp="step"][data-n="1"]').click();
   await expect(board.locator('tr.me')).toContainText('多');
+  const adj = box.getByTestId('rp-adjust');
+  await expect(adj).toBeVisible();
+  await adj.locator('[data-rp="half"]').click();
+  await expect(box.getByTestId('rp-queued')).toContainText('減倉 50%');
+  await box.locator('[data-rp="step"][data-n="1"]').click();
+  await expect(box.getByTestId('rp-queued')).toHaveCount(0);
+  await box.locator('#rp-slp').fill('1');
+  await adj.locator('[data-rp="modify"]').click();
+  await expect(box.getByTestId('rp-queued')).toContainText('停損改為');
+  await box.getByTestId('rp-adjust').locator('[data-rp="reverse"]').click();
+  await expect(box.getByTestId('rp-queued')).toContainText('反手');
+  await box.locator('[data-rp="step"][data-n="1"]').click();
+  await expect(board.locator('tr.me')).toContainText('空');
+  // 自動交易：交給 AI 大師，再換成學習型 AI
+  await box.locator('#ar-auto').selectOption('master');
+  await expect(box.locator('#ar-auto-desc')).toContainText('自動交易中');
+  await box.locator('#ar-auto').selectOption('learner');
+  await expect(board.locator('tr.me')).toContainText('學習型 AI');
+  // 自動播放（極速）再暫停
+  await box.locator('[data-rp-speed]').selectOption('20');
+  await box.locator('[data-rp="auto"]').click();
+  await expect(box.locator('[data-rp="auto"]')).toContainText('暫停');
+  await page.waitForTimeout(300);
+  if (await box.locator('[data-rp="auto"]').isEnabled()) await box.locator('[data-rp="auto"]').click();
   await box.locator('[data-rp-aimarks]').check();
-  await box.locator('[data-rp="step"][data-n="10"]').click();
-  await box.locator('[data-rp="reveal"]').click();
+  if (await box.locator('[data-rp="reveal"]').isEnabled()) await box.locator('[data-rp="reveal"]').click();
   const fin = box.getByTestId('arena-final');
   await expect(fin).toBeVisible();
-  await expect(fin).toContainText('名');
+  await expect(fin).toContainText('期間報酬');
   await expect(fin).toContainText('抱緊阿婆');
   await expect(box.getByTestId('arena-record')).toContainText('共 1 場');
   // 再來一局：戰績累積

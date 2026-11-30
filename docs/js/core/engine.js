@@ -88,8 +88,13 @@ function runTrade(ctx, k, s, Wb, acct, hi, onBar) {
   // 「本金 %」單位：停損時毛損 = 進場前資金袋淨值 × 比例 → 換算成價格幅度（和 USDT 金額相同的換算）
   const slF = cfg.slUsdt > 0 ? cfg.slUsdt / notional : cfg.slCap > 0 ? (cfg.slCap * Wb) / notional : slF0;
   const tpF = cfg.tpUsdt > 0 ? cfg.tpUsdt / notional : cfg.tpCap > 0 ? (cfg.tpCap * Wb) / notional : cfg.tp > 0 ? dist(cfg.tp) : 0;
-  const slP = slF > 0 ? entry * (1 - d * slF) : NaN;
-  const tpP = tpF > 0 ? entry * (1 + d * tpF) : NaN;
+  let slP = slF > 0 ? entry * (1 - d * slF) : NaN;
+  let tpP = tpF > 0 ? entry * (1 + d * tpF) : NaN;
+  // 持倉中途的調整（模擬下單／對戰用）：在第 j 根「開盤」生效（都是第 j−1 根收盤後才決定的）
+  //  {j, kind:'sl'|'tp', price(NaN＝取消)}、{j, kind:'reduce', frac}（市價減倉）、{j, kind:'add', margin}（市價加碼）
+  const mods = cfg.mods || null;
+  let mi = 0;
+  let slMoved = false;
   const so = cfg.so && cfg.so.frac > 0 && cfg.so.at > 0 ? cfg.so : null; // 分批出場
   const tp1P = so ? entry * (1 + d * dist(so.at)) : NaN;
   const si = cfg.si && cfg.si.count > 0 && cfg.si.step > 0 ? cfg.si : null; // 加碼／分批進場
@@ -143,6 +148,31 @@ function runTrade(ctx, k, s, Wb, acct, hi, onBar) {
     legs.push({ kind: 'add', idx: j, price: px, qty: aq });
     pLiq = liqPrice(avg, q, M + fundOpen);
   };
+  const marketReduce = (frac, j) => {
+    const px = o[j] * (1 - d * slip);
+    let pq = q * Math.min(0.99, Math.max(0, frac));
+    if (lot > 0) pq = Math.floor(pq / lot) * lot;
+    if (!(pq > 0) || pq >= q) return;
+    const gross = d * pq * (px - avg);
+    const fee = exitFee(pq, px);
+    grossDone += gross; feeExitDone += fee;
+    const share = pq / q;
+    M *= 1 - share; fundOpen *= 1 - share; q -= pq;
+    legs.push({ kind: 'reduce', idx: j, price: px, qty: pq, pnl: gross - fee });
+    pLiq = liqPrice(avg, q, M + fundOpen);
+  };
+  const marketAdd = (margin, j) => {
+    const px = o[j] * (1 + d * slip);
+    const aq = sizeQ(margin, px);
+    if (!(aq > 0)) return;
+    const addM = (aq * px) / L;
+    const fee = Math.max(minFee, aq * px * rateIn);
+    if (M + addM + feeEntries + fee > Wb + 1e-9) return; // 資金不夠 → 不加
+    avg = (q * avg + aq * px) / (q + aq);
+    q += aq; M += addM; feeEntries += fee;
+    legs.push({ kind: 'add', idx: j, price: px, qty: aq });
+    pLiq = liqPrice(avg, q, M + fundOpen);
+  };
   const addLevel = () => entry * (1 + d * (si.mode === 'favor' ? 1 : -1) * dist(si.step) * (adds + 1));
 
   let exitIdx = -1;
@@ -165,6 +195,14 @@ function runTrade(ctx, k, s, Wb, acct, hi, onBar) {
       if (r) {
         const px = o[j] * (1 - d * slip);
         reason = r; exitIdx = j; exitPrice = px; break;
+      }
+      while (mods && mi < mods.length && mods[mi].j <= j) {
+        const m = mods[mi++];
+        if (m.j < j) continue; // 進場那根之前送出的調整不適用
+        if (m.kind === 'sl') { slP = m.price > 0 ? m.price : NaN; slMoved = true; }
+        else if (m.kind === 'tp') tpP = m.price > 0 ? m.price : NaN;
+        else if (m.kind === 'reduce') marketReduce(m.frac, j);
+        else if (m.kind === 'add') marketAdd(m.margin, j);
       }
     }
 
@@ -236,7 +274,7 @@ function runTrade(ctx, k, s, Wb, acct, hi, onBar) {
       }
       const gapStop = j > k && !Number.isNaN(preStop) && (d > 0 ? o[j] <= preStop : o[j] >= preStop);
       const px = (gapStop ? o[j] : stop) * (1 - d * slip);
-      reason = stopIsTrail && (Number.isNaN(slP) || (d > 0 ? stop > slP : stop < slP)) ? 'trail' : stopIsBe ? 'be' : 'sl';
+      reason = stopIsTrail && (Number.isNaN(slP) || (d > 0 ? stop > slP : stop < slP)) ? 'trail' : stopIsBe ? 'be' : slMoved && (d > 0 ? stop >= entry : stop <= entry) ? 'trail' : 'sl';
       exitIdx = j; exitPrice = px; break;
     }
     if (tp1Hit) doPartial(tp1P, j); // 分批出場（限價單，不加滑價）
@@ -253,8 +291,11 @@ function runTrade(ctx, k, s, Wb, acct, hi, onBar) {
       const px = c[j] * (1 - d * slip);
       reason = 'end'; exitIdx = j; exitPrice = px; break;
     }
-    // 仍持倉：回報收盤時的未實現損益
-    onBar(j, grossDone - feeExitDone - feeEntries + fundTotal + d * q * (c[j] - avg));
+    // 仍持倉：回報收盤時的未實現損益（wantEnd：另外回報「如果這根收盤平倉」的淨損益，含出場手續費與滑價，模擬下單用）
+    if (ctx.wantEnd) {
+      const px = c[j] * (1 - d * slip);
+      onBar(j, 0, grossDone + d * q * (px - avg) - feeEntries - feeExitDone - exitFee(q, px) + fundTotal);
+    } else onBar(j, grossDone - feeExitDone - feeEntries + fundTotal + d * q * (c[j] - avg));
   }
 
   // 結算（剩下的部位）
@@ -277,6 +318,7 @@ function runTrade(ctx, k, s, Wb, acct, hi, onBar) {
     fee: feeEntries + feeExitDone + feeOut, funding: fundTotal, gross, pnl: net, ret: net / Wb, equityBefore: Wb,
     reason, mae, mfe, liqDist, bars: exitIdx - k + 1,
   };
+  if (mods) Object.assign(trade, { slNow: slP, tpNow: tpP, qtyNow: q, marginNow: M, avgNow: avg, liqNow: pLiq });
   if (legs.length) { trade.legs = legs; trade.avgEntry = avg; }
   return { trade, exitIdx, net, liq };
 }
@@ -286,9 +328,10 @@ function runTrade(ctx, k, s, Wb, acct, hi, onBar) {
  * 模擬到第 hi−1 根；hi−1 根收盤時還沒出場，就以「如果現在平倉」的價格結算（reason＝'end'）。
  * cfg.maxBars 可用來在第 k+maxBars 根開盤平倉（手動平倉）。
  */
-export function simulateOneTrade(ds, S, cfg, k, hi, capital) {
+export function simulateOneTrade(ds, S, cfg, k, hi, capital, onEnd = null) {
   const ctx = makeCtx(ds, S, cfg);
-  return runTrade(ctx, k, k - 1, capital, capital, hi, () => {});
+  if (onEnd) ctx.wantEnd = true;
+  return runTrade(ctx, k, k - 1, capital, capital, hi, onEnd ? (j, _m, net) => onEnd(j, net) : () => {});
 }
 
 /**

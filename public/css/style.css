@@ -333,7 +333,7 @@ body.tut-open { overflow: hidden; }
 
 /* ---- 模擬下單 ---- */
 .rp-head h2 { margin: 0 0 4px; }
-.rp-controls { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; }
+.rp-controls { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; align-items: center; }
 .rp-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .card-lite { border: 1px solid var(--border); background: var(--panel-2); border-radius: 10px; padding: 12px; min-width: 0; }
 .rp-row { display: flex; justify-content: space-between; gap: 8px; padding: 3px 0; font-size: 14px; }
@@ -367,3 +367,9 @@ body.tut-open { overflow: hidden; }
 .race-legend i { display: inline-block; width: 12px; height: 3px; border-radius: 2px; margin-right: 4px; vertical-align: middle; }
 .arena-win { font-size: 17px; margin-bottom: 4px; }
 .arena-bots { display: grid; gap: 4px; }
+.rp-adjust { margin-top: 10px; border-top: 1px dashed var(--border); padding-top: 8px; }
+.rp-btns { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; align-items: center; }
+.rp-btns input { width: 7.5em; }
+.rp-speed select { margin-left: 4px; }
+.rp-auto select { width: 100%; margin-top: 4px; }
+.rv-list li.me { background: var(--info-bg); border-radius: 6px; }
