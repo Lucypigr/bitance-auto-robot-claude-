@@ -860,7 +860,9 @@ test('模擬下單：回到半天前、下單、一根一根播放看損益、�
   await box.locator('[data-rp-ind="macd"]').check();
   await box.locator('[data-rp-ind="bb"]').check();
   await box.locator('[data-rp-ind="kd"]').check();
+  for (const k of ['kc', 'don', 'st', 'vwap', 'fib', 'adx', 'atr', 'cci', 'mfi', 'obv']) await box.locator(`[data-rp-ind="${k}"]`).check();
   await expect(box.locator('#rp-chart canvas').first()).toBeVisible();
+  for (const k of ['kc', 'don', 'st', 'vwap', 'fib', 'adx', 'atr', 'cci', 'mfi', 'obv', 'macd', 'kd']) await box.locator(`[data-rp-ind="${k}"]`).uncheck();
   await box.locator('[data-rp-tf="1h"]').click();
   await expect(box.locator('#rp-chartnote')).toContainText('1 小時');
   expect(errors).toEqual([]);
@@ -884,6 +886,16 @@ test('模擬下單：回到半天前、下單、一根一根播放看損益、�
   }
   await expect(box.getByTestId('rp-trades').locator('tbody tr').first()).not.toContainText('還沒有平倉');
   await expect(box.getByTestId('rp-stats')).toContainText('已平倉筆數');
+  // 平倉後自動出現這筆的回顧：沒設停損 → 標示問題
+  const rv = box.getByTestId('rp-review');
+  await expect(rv).toBeVisible();
+  await expect(rv).toContainText('下單當下的判斷');
+  await expect(rv).toContainText('沒有設停損');
+  await expect(rv.getByTestId('rp-review-quality')).toContainText('決策');
+  await rv.locator('[data-rp="review-close"]').click();
+  await expect(box.getByTestId('rp-review')).toHaveCount(0);
+  await box.locator('[data-rp-review="0"]').click();
+  await expect(box.getByTestId('rp-review')).toContainText('第 1 筆交易回顧');
   // 超過資金會被擋
   await box.locator('#rp-margin').fill('999999');
   await box.locator('[data-rp="place"]').click();
@@ -891,6 +903,8 @@ test('模擬下單：回到半天前、下單、一根一根播放看損益、�
   // 揭曉
   await box.locator('[data-rp="reveal"]').click();
   await expect(box.getByTestId('rp-final')).toContainText('模擬結束');
+  await expect(box.getByTestId('rp-summary')).toContainText('整體回顧');
+  await expect(box.getByTestId('rp-summary')).toContainText('沒有設停損');
   await expect(box.locator('[data-rp="place"]')).toBeDisabled();
   // 隨機模式：日期隱藏
   await page.selectOption('#rp-offset', 'random');
