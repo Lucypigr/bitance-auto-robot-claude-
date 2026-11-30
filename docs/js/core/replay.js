@@ -64,6 +64,39 @@ export class ReplaySession {
     return out;
   }
 
+  timeOf(i) { return this.ds.times ? this.ds.times[i] : this.ds.t0 + i * this.ds.baseMs; }
+
+  /** 這一根（執行週期）屬於哪一根大週期 K 線（以 UTC 對齊，和幣安相同） */
+  bucketOf(i, tfMs) { const t = this.timeOf(i); return Math.floor(t / tfMs) * tfMs; }
+
+  /**
+   * 把執行週期的 K 線合成大週期（例如 5 分 → 1 小時），只用到目前這一根為止。
+   * 最後一根大週期 K 線若還沒走完，就是「形成中」（partial），和實盤看盤時一樣會跟著每一根更新。
+   */
+  aggregate(tfMs) {
+    const S = this.S;
+    const out = [];
+    let cur = null;
+    if (!(tfMs > this.ds.baseMs)) {
+      for (let i = S.first; i <= this.cursor; i++) if (!Number.isNaN(S.o[i])) out.push({ t: this.timeOf(i), o: S.o[i], h: S.h[i], l: S.l[i], c: S.c[i], v: S.v[i] || 0, i0: i, i1: i, partial: false });
+      return out;
+    }
+    for (let i = S.first; i <= this.cursor; i++) {
+      if (Number.isNaN(S.o[i])) continue;
+      const b = this.bucketOf(i, tfMs);
+      if (!cur || cur.t !== b) {
+        cur = { t: b, o: S.o[i], h: S.h[i], l: S.l[i], c: S.c[i], v: S.v[i] || 0, i0: i, i1: i, partial: false };
+        out.push(cur);
+      } else {
+        if (S.h[i] > cur.h) cur.h = S.h[i];
+        if (S.l[i] < cur.l) cur.l = S.l[i];
+        cur.c = S.c[i]; cur.v += S.v[i] || 0; cur.i1 = i;
+      }
+    }
+    if (cur) cur.partial = this.timeOf(cur.i1) + this.ds.baseMs < cur.t + tfMs;
+    return out;
+  }
+
   cfgOf(order) {
     const tax = this.market === 'tw' ? (this.S.isEtf ? this.costs.taxEtf ?? 0.001 : this.costs.tax ?? 0.003) : 0;
     const cfg = strategyToCfg({ dir: order.dir, lev: order.lev, sl: order.sl, tp: order.tp, unit: 'pct', posUsdt: order.margin }, this.costs, this.market);
