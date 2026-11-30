@@ -148,6 +148,7 @@
         <div class="muted small"><span data-term="capital_split">資金會平均分配</span>給每個幣種。預設手續費：永續 0.05%、現貨 0.1%（切換市場時自動調整）。</div>
       </details>
       <div id="load-progress" class="progress" hidden><div class="bar"></div><span class="ptext"></span></div>
+      <button id="btn-cancel-load" class="btn small danger" type="button" hidden>取消</button>
       <div id="data-info" class="muted small"></div>
     </section>
 
@@ -157,6 +158,7 @@
         <button type="button" class="tab active" role="tab" id="tab-search" aria-selected="true" data-tab="search">🔎 自動搜尋最佳組合</button>
         <button type="button" class="tab" role="tab" id="tab-manual" aria-selected="false" data-tab="manual">🛠 手動設定策略</button>
         <button type="button" class="tab" role="tab" id="tab-study" aria-selected="false" data-tab="study">🔬 市場研究</button>
+        <button type="button" class="tab" role="tab" id="tab-replay" aria-selected="false" data-tab="replay">🎮 模擬下單</button>
       </div>
 
       <!-- 自動搜尋 -->
@@ -338,6 +340,16 @@
         </div>
         <button id="btn-scan" class="btn primary block" type="button">🔬 開始掃描價格行為</button>
       </div>
+      <!-- 模擬下單（K 線回放） -->
+      <div id="pane-replay" class="pane" hidden>
+        <div class="note info">把時間倒回過去：畫面只會出現<b>當時已經收盤</b>的 K 線。你自己決定做多或做空、投入多少、槓桿與停損停利，下單後一根一根往前播放，<b>馬上知道這筆是賺是賠</b>。成交、手續費、滑價、強制平倉都和回測相同。</div>
+        <div class="field"><label class="label" for="rp-symbol">標的（從步驟 1 已選的幣種中挑）</label><select id="rp-symbol"></select></div>
+        <div class="field"><label class="label" for="rp-offset">回到多久以前開始</label>
+          <select id="rp-offset"><option value="12h" selected>半天前</option><option value="1d">1 天前</option><option value="3d">3 天前</option><option value="7d">1 週前</option><option value="30d">1 個月前</option><option value="random">隨機時間點（不告訴你是哪一天）</option></select></div>
+        <div class="field"><label class="label" for="rp-capital"><span data-cur="模擬資金（{C}）">模擬資金（USDT）</span></label><input id="rp-capital" type="number" min="10" step="10" value="1000"></div>
+        <div class="muted small">K 線週期＝步驟 1 的「執行週期」（看半天、一天的行情建議用 5 分或 15 分）；手續費、滑價、維持保證金用步驟 1 的設定。「隨機時間點」會把日期藏起來，避免你憑記憶知道之後的走勢。</div>
+        <button id="btn-replay" class="btn primary block" type="button">🎮 開始模擬</button>
+      </div>
       <div id="run-error" class="note bad" role="alert" hidden></div>
     </section>
   </aside>
@@ -354,6 +366,7 @@
       <div id="r-actions" class="card act-bar" data-testid="actions" hidden></div>
       <div id="r-wf" class="card" hidden data-testid="wf"></div>
       <div id="r-study" class="card" hidden data-testid="study"></div>
+      <div id="r-replay" class="card" hidden data-testid="replay"></div>
       <div id="r-champions" class="champions" hidden></div>
       <div id="r-verdict" class="card"></div>
       <div id="r-compare" class="card"></div>

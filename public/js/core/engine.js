@@ -282,6 +282,16 @@ function runTrade(ctx, k, s, Wb, acct, hi, onBar) {
 }
 
 /**
+ * 單筆交易（模擬下單用）：在第 k 根開盤進場，用和回測完全相同的規則（滑價、手續費、停損停利、清算、資金費率）
+ * 模擬到第 hi−1 根；hi−1 根收盤時還沒出場，就以「如果現在平倉」的價格結算（reason＝'end'）。
+ * cfg.maxBars 可用來在第 k+maxBars 根開盤平倉（手動平倉）。
+ */
+export function simulateOneTrade(ds, S, cfg, k, hi, capital) {
+  const ctx = makeCtx(ds, S, cfg);
+  return runTrade(ctx, k, k - 1, capital, capital, hi, () => {});
+}
+
+/**
  * 「各標的獨立資金袋」模式：一檔標的用自己的資金滾動交易。
  * @param {object} ds 資料集
  * @param {object} S 該標的資料

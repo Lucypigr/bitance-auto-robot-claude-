@@ -175,3 +175,57 @@ test('歷史漲幅榜：掃描多個合約，與直接用日線計算的結果�
   for (let i = 1; i < sorted.length; i++) assert.ok(sorted[i - 1].histRet >= sorted[i].histRet);
   assert.equal(sortSymbols([{ symbol: 'X', quoteVolume: 1 }, ...list], 'hist').at(-1).symbol, 'X', '沒有榜單資料的排最後');
 });
+
+import { requestWeight } from '../../public/js/data/binance.js';
+test('權重：永續 K 線每頁 1000 根（權重 5，比 1500 根的 10 省）；超過預算會主動等待，不會撞上限', async () => {
+  assert.equal(requestWeight('perp', '/fapi/v1/klines?x'), 5);
+  assert.equal(requestWeight('spot', '/api/v3/klines?x'), 2);
+  assert.equal(requestWeight('spot', '/api/v3/ticker/24hr'), 80);
+  let t = 0;
+  const slept = [];
+  const ok = async () => ({ ok: true, status: 200, headers: { get: () => null }, json: async () => [] });
+  const c = new BinanceClient({ fetchImpl: ok, budget: { spot: 60, perp: 60 }, clock: () => t, sleepFn: async (ms) => { slept.push(ms); t += ms; } });
+  const statuses = [];
+  c.onStatus = (s) => statuses.push(s);
+  for (let i = 0; i < 20; i++) await c.getJson('perp', '/fapi/v1/klines?a', null); // 每次 5，預算 60/分
+  // 前 12 次用掉滿桶的 60，之後每次要等 5 秒（5 ÷ 60 × 60000）
+  const total = slept.reduce((a, b) => a + b, 0);
+  assert.ok(Math.abs(total - 8 * 5000) <= 10, `總等待 ${total}`);
+  assert.ok(statuses.every((s) => s.kind === 'throttle'));
+});
+
+test('被擋（429）時全體暫停並回報，之後自動繼續；回應標頭顯示快用完時也會先停', async () => {
+  let t = 0;
+  let n = 0;
+  const f = async () => {
+    n++;
+    if (n === 2) return { ok: false, status: 429, headers: { get: (k) => (k === 'Retry-After' ? '7' : null) }, json: async () => ({}) };
+    return { ok: true, status: 200, headers: { get: (k) => (k === 'x-mbx-used-weight-1m' && n === 4 ? '2300' : null) }, json: async () => [] };
+  };
+  const statuses = [];
+  const c = new BinanceClient({ fetchImpl: f, clock: () => t, sleepFn: async (ms) => { t += ms; }, endpoints: { spot: [], perp: ['https://x'] } });
+  c.onStatus = (s) => statuses.push(s);
+  await c.getJson('perp', '/fapi/v1/klines?a', null);
+  await c.getJson('perp', '/fapi/v1/klines?b', null); // 第 2 次被 429 → 等 7 秒 → 重試成功
+  assert.equal(statuses[0].kind, 'rate');
+  assert.equal(statuses[0].waitMs, 7000);
+  assert.ok(t >= 7000);
+  await c.getJson('perp', '/fapi/v1/klines?c', null); // 回應說已用 2300/2400 → 暫停到下一分鐘
+  assert.ok(statuses.some((s) => s.kind === 'throttle'));
+  assert.ok(c.pauseUntil.perp > t);
+});
+
+test('下載進度以「頁」計算，快取命中時直接補滿；限流狀態會轉給介面', async () => {
+  const fake = new FakeBinance({ nowMs: NOW });
+  const client = new BinanceClient({ fetchImpl: fakeFetch(fake) });
+  const store = new MemoryStore();
+  const seen = [];
+  await loadMarketData(client, store, { market: 'spot', symbols: ['BTCUSDT'], baseTf: '5m', tfs: [], days: 7, now: NOW, onProgress: (p) => seen.push(p) });
+  const last = seen[seen.length - 1];
+  assert.equal(last.done, last.total);
+  assert.ok(last.total >= 2, `頁數 ${last.total}`);
+  assert.ok(seen.some((p) => p.done > 0 && p.done < p.total), '應有中間進度');
+  const seen2 = [];
+  await loadMarketData(client, store, { market: 'spot', symbols: ['BTCUSDT'], baseTf: '5m', tfs: [], days: 7, now: NOW, onProgress: (p) => seen2.push(p) });
+  assert.equal(seen2[seen2.length - 1].done, seen2[seen2.length - 1].total, '快取命中也會到 100%');
+});

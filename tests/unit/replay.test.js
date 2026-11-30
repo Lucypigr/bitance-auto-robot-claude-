@@ -1,0 +1,108 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { ReplaySession, replayStart, HISTORY_BARS } from '../../public/js/core/replay.js';
+import { mkDs, flat } from '../helpers/ds.js';
+
+const near = (a, b, e = 1e-6) => assert.ok(Math.abs(a - b) <= e, `${a} !≈ ${b}`);
+const C0 = { fee: 0, slippage: 0, mmr: 0.005 };
+function session(tail, { start = 2, capital = 1000, costs = C0, market = 'perp' } = {}) {
+  const bars = [...flat(100, start + 1), ...tail];
+  const { ds } = mkDs(bars, { market });
+  return new ReplaySession({ ds, si: 0, start, capital, costs });
+}
+
+test('看不到未來：candles 只到目前這一根；下單後要等下一根「開盤價」才成交', () => {
+  const s = session([[100, 101, 99, 100], [110, 112, 108, 111], ...flat(111, 3)]);
+  assert.equal(s.candles().at(-1).i, s.cursor);
+  s.place({ dir: 'long', margin: 100, lev: 1 });
+  assert.equal(s.status().open, null);
+  assert.ok(s.status().pending);
+  s.step(1);
+  const st = s.status();
+  assert.equal(st.open.entryPrice, 100, '以下一根的開盤價成交');
+  assert.equal(st.open.entryIdx, s.cursor);
+});
+
+test('做多 → 往前播放 → 即時損益；手動平倉在下一根開盤成交；資金與報酬率正確', () => {
+  const s = session([[100, 101, 99, 100], [110, 112, 108, 111], [111, 113, 110, 112], ...flat(112, 3)]);
+  s.place({ dir: 'long', margin: 100, lev: 2 }); // 名目 200 → 2 單位
+  s.step(1); // 進場 100
+  s.step(1); // 收盤 111
+  near(s.status().open.pnl, 2 * (111 - 100));
+  near(s.status().open.roe, 22 / 100);
+  s.close();
+  assert.equal(s.status().open.closing, true);
+  s.step(1); // 下一根開盤 111 平倉
+  assert.equal(s.trades.length, 1);
+  assert.equal(s.trades[0].reason, 'time');
+  assert.equal(s.trades[0].manual, true);
+  near(s.trades[0].pnl, 22);
+  near(s.cash, 1022);
+  near(s.status().ret, 0.022);
+  assert.equal(s.status().open, null);
+});
+
+test('停利／停損自動觸發，播放會停在出場那一根；做空對稱', () => {
+  const s = session([[100, 101, 99, 100], [100, 106, 99.5, 105], ...flat(105, 5)]);
+  s.place({ dir: 'long', margin: 100, lev: 1, tp: 5 });
+  const moved = s.step(10); // 要求播 10 根，但停利後就停
+  assert.equal(s.trades[0].reason, 'tp');
+  near(s.trades[0].pnl, 5);
+  assert.ok(moved < 10);
+  const t = session([[100, 101, 99, 100], [100, 100.5, 94, 95], ...flat(95, 3)]);
+  t.place({ dir: 'short', margin: 100, lev: 1, tp: 4 });
+  t.step(5);
+  assert.equal(t.trades[0].reason, 'tp');
+  near(t.trades[0].pnl, 4);
+});
+
+test('高槓桿被清算：虧掉整筆保證金', () => {
+  const s = session([[100, 101, 99, 100], [100, 100, 85, 86], ...flat(86, 3)]);
+  s.place({ dir: 'long', margin: 100, lev: 10 });
+  s.step(5);
+  assert.equal(s.trades[0].reason, 'liq');
+  near(s.trades[0].pnl, -100);
+  near(s.cash, 900);
+});
+
+test('成本：手續費與滑價會讓剛進場就小虧', () => {
+  const s = session([[100, 100, 100, 100], ...flat(100, 3)], { costs: { fee: 0.001, slippage: 0.001, mmr: 0.005 } });
+  s.place({ dir: 'long', margin: 100, lev: 1 });
+  s.step(1);
+  assert.ok(s.status().open.pnl < 0, '價格沒動也因成本小虧');
+});
+
+test('下單驗證：不能重複下單、超過資金、現貨做空、現貨開槓桿；可取消掛單', () => {
+  const s = session([...flat(100, 5)]);
+  assert.throws(() => s.place({ dir: 'long', margin: 2000, lev: 1 }), /超過可用資金/);
+  s.place({ dir: 'long', margin: 100, lev: 1 });
+  assert.throws(() => s.place({ dir: 'long', margin: 100, lev: 1 }), /已經有持倉或掛單/);
+  s.cancel();
+  assert.equal(s.pending, null);
+  const spot = session([...flat(100, 5)], { market: 'spot' });
+  assert.throws(() => spot.place({ dir: 'short', margin: 100, lev: 1 }), /現貨不能做空/);
+  assert.throws(() => spot.place({ dir: 'long', margin: 100, lev: 3 }), /槓桿/);
+});
+
+test('揭曉：一路播放到最後，持倉以最後一根收盤結算；播放到底後不能再下單', () => {
+  const s = session([[100, 101, 99, 100], ...Array.from({ length: 10 }, (_, i) => [100 + i, 101 + i, 99 + i, 101 + i])]);
+  s.place({ dir: 'long', margin: 100, lev: 1 });
+  s.reveal();
+  assert.ok(s.done);
+  assert.equal(s.trades.length, 1);
+  assert.equal(s.trades[0].reason, 'end');
+  assert.ok(s.trades[0].pnl > 0);
+  assert.throws(() => s.place({ dir: 'long', margin: 10, lev: 1 }), /最後一根/);
+});
+
+test('起點：依回推時間換算根數；資料不夠時說明要調多長；隨機起點在範圍內', () => {
+  const n = HISTORY_BARS + 400;
+  const { ds } = mkDs(flat(100, n)); // 1h
+  assert.equal(replayStart(ds, 0, '12h'), n - 1 - 12);
+  assert.equal(replayStart(ds, 0, '1d'), n - 1 - 24);
+  assert.throws(() => replayStart(ds, 0, '30d'), /至少 \d+ 天/);
+  const r = replayStart(ds, 0, 'random', () => 0.5);
+  assert.ok(r >= HISTORY_BARS && r < n - 20);
+  const daily = mkDs(flat(100, n), { baseMs: 86400000 }).ds;
+  assert.throws(() => replayStart(daily, 0, '12h'), /執行週期太大/);
+});
