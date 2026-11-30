@@ -911,3 +911,52 @@ test('模擬下單：回到半天前、下單、一根一根播放看損益、�
   await page.locator('#btn-replay').click();
   await expect(box.getByTestId('rp-time')).toContainText('隨機模式');
 });
+
+test('對戰 AI：和 5 位 AI 同場比賽、即時排名與 AI 動態、揭曉後顯示名次與戰績', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.goto('/index.html');
+  await page.locator('#tab-arena').click();
+  await expect(page.locator('#pane-arena')).toBeVisible();
+  await expect(page.locator('input[name="ar-bot"]')).toHaveCount(5);
+  // 至少要選一位對手
+  for (const c of await page.locator('input[name="ar-bot"]').all()) await c.uncheck();
+  await page.locator('#btn-arena').click();
+  await expect(page.locator('#run-error')).toContainText('至少選一位');
+  for (const c of await page.locator('input[name="ar-bot"]').all()) await c.check();
+  await page.selectOption('#ar-offset', '12h');
+  await page.locator('#btn-arena').click();
+  const box = page.getByTestId('arena');
+  await expect(box).toBeVisible({ timeout: 60000 });
+  await expect(box.locator('h2')).toContainText('對戰 AI');
+  const board = box.getByTestId('arena-board');
+  await expect(board.locator('tbody tr')).toHaveCount(6);
+  await expect(board.locator('tr.me')).toContainText('你');
+  await expect(board.locator('svg.race polyline')).toHaveCount(6);
+  await expect(box.getByTestId('arena-feed')).toContainText('抱緊阿婆'); // 第一根就買進
+  // 你也下一單，播放
+  await box.locator('#rp-margin').fill('300');
+  await box.locator('[data-rp="place"]').click();
+  await box.locator('[data-rp="step"][data-n="1"]').click();
+  await expect(board.locator('tr.me')).toContainText('多');
+  await box.locator('[data-rp-aimarks]').check();
+  await box.locator('[data-rp="step"][data-n="10"]').click();
+  await box.locator('[data-rp="reveal"]').click();
+  const fin = box.getByTestId('arena-final');
+  await expect(fin).toBeVisible();
+  await expect(fin).toContainText('名');
+  await expect(fin).toContainText('抱緊阿婆');
+  await expect(box.getByTestId('arena-record')).toContainText('共 1 場');
+  // 再來一局：戰績累積
+  await box.locator('[data-rp="again"]').click();
+  await expect(box.getByTestId('arena-board')).toBeVisible();
+  await box.locator('[data-rp="reveal"]').click();
+  await expect(box.getByTestId('arena-record')).toContainText('共 2 場');
+  // 一般模擬下單不受影響（沒有排名區）
+  await page.locator('#tab-replay').click();
+  await page.locator('#btn-replay').click();
+  await expect(page.getByTestId('replay')).toBeVisible({ timeout: 60000 });
+  await expect(page.getByTestId('replay').getByTestId('arena-board')).toHaveCount(0);
+  await expect(page.getByTestId('arena')).toBeHidden();
+  expect(errors).toEqual([]);
+});

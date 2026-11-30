@@ -159,6 +159,7 @@
         <button type="button" class="tab" role="tab" id="tab-manual" aria-selected="false" data-tab="manual">🛠 手動設定策略</button>
         <button type="button" class="tab" role="tab" id="tab-study" aria-selected="false" data-tab="study">🔬 市場研究</button>
         <button type="button" class="tab" role="tab" id="tab-replay" aria-selected="false" data-tab="replay">🎮 模擬下單</button>
+        <button type="button" class="tab" role="tab" id="tab-arena" aria-selected="false" data-tab="arena">🏆 對戰 AI</button>
       </div>
 
       <!-- 自動搜尋 -->
@@ -350,6 +351,21 @@
         <div class="muted small">K 線週期＝步驟 1 的「執行週期」（看半天、一天的行情建議用 5 分或 15 分）；手續費、滑價、維持保證金用步驟 1 的設定。「隨機時間點」會把日期藏起來，避免你憑記憶知道之後的走勢。</div>
         <button id="btn-replay" class="btn primary block" type="button">🎮 開始模擬</button>
       </div>
+      <!-- 對戰 AI -->
+      <div id="pane-arena" class="pane" hidden>
+        <div class="note info">和 <b>AI 交易員</b>比賽：同一段歷史行情、同樣的模擬資金、同樣的手續費與成交規則，播放結束時<b>淨值最高的贏</b>。AI 也只看得到已收盤的 K 線、下一根開盤才成交，<b>沒有偷看未來</b>。</div>
+        <div class="field"><label class="label" for="ar-symbol">標的（從步驟 1 已選的中挑）</label><select id="ar-symbol"></select></div>
+        <div class="grid2">
+          <div class="field"><label class="label" for="ar-offset">比賽從哪裡開始</label>
+            <select id="ar-offset"><option value="random" selected>隨機時間點（隱藏日期）</option><option value="12h">半天前</option><option value="1d">1 天前</option><option value="3d">3 天前</option><option value="7d">1 週前</option><option value="30d">1 個月前</option></select></div>
+          <div class="field"><label class="label" for="ar-length">比賽長度</label>
+            <select id="ar-length"><option value="50">50 根（快速一局）</option><option value="100" selected>100 根</option><option value="200">200 根</option><option value="all">播到資料最後一根</option></select></div>
+        </div>
+        <div class="field"><label class="label" for="ar-capital"><span data-cur="每人模擬資金（{C}）">每人模擬資金（USDT）</span></label><input id="ar-capital" type="number" min="10" step="10" value="1000"></div>
+        <div class="field"><div class="label">對手（可多選）</div><div id="ar-bots" class="checks arena-bots"></div></div>
+        <div class="muted small">K 線週期＝步驟 1 的「執行週期」；「從半天前開始」時，比賽長度最多到最新一根。現貨與台股不能做空，AI 也只會做多。</div>
+        <button id="btn-arena" class="btn primary block" type="button">🏆 開始對戰</button>
+      </div>
       <div id="run-error" class="note bad" role="alert" hidden></div>
     </section>
   </aside>
@@ -367,6 +383,7 @@
       <div id="r-wf" class="card" hidden data-testid="wf"></div>
       <div id="r-study" class="card" hidden data-testid="study"></div>
       <div id="r-replay" class="card" hidden data-testid="replay"></div>
+      <div id="r-arena" class="card" hidden data-testid="arena"></div>
       <div id="r-champions" class="champions" hidden></div>
       <div id="r-verdict" class="card"></div>
       <div id="r-compare" class="card"></div>
