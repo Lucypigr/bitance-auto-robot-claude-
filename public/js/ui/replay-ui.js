@@ -5,19 +5,30 @@ import { fmtMoney, fmtPct, fmtPrice, fmtStamp, signClass } from './format.js';
 import { REASON_REPLAY } from '../core/replay.js';
 import { TF_LABEL, TF_MS, TIMEFRAMES, tfIndex } from '../core/util.js';
 import * as I from '../core/indicators.js';
+import { reviewTrade, reviewSession } from '../core/review.js';
 
 const VIEW_KEY = 'bt.replay.view';
 export const INDICATORS = [
-  { key: 'ema20', label: 'EMA20', kind: 'overlay' },
-  { key: 'ema50', label: 'EMA50', kind: 'overlay' },
-  { key: 'ema200', label: 'EMA200', kind: 'overlay' },
-  { key: 'bb', label: '布林通道', kind: 'overlay' },
-  { key: 'vol', label: '成交量', kind: 'pane' },
-  { key: 'rsi', label: 'RSI', kind: 'pane' },
-  { key: 'macd', label: 'MACD', kind: 'pane' },
-  { key: 'kd', label: 'KD', kind: 'pane' },
+  { key: 'ema20', label: 'EMA20', kind: 'overlay', term: 'ema' },
+  { key: 'ema50', label: 'EMA50', kind: 'overlay', term: 'ema' },
+  { key: 'ema200', label: 'EMA200', kind: 'overlay', term: 'ema' },
+  { key: 'bb', label: '布林通道(20,2)', kind: 'overlay', term: 'bollinger_upper' },
+  { key: 'kc', label: 'Keltner(20,10,2)', kind: 'overlay', term: 'keltner' },
+  { key: 'don', label: '唐奇安(20)', kind: 'overlay', term: 'donchian' },
+  { key: 'st', label: 'Supertrend(10,3)', kind: 'overlay', term: 'supertrend' },
+  { key: 'vwap', label: 'VWAP（每日）', kind: 'overlay', term: 'vwap' },
+  { key: 'fib', label: '斐波那契（最近波段）', kind: 'overlay', term: 'fibonacci' },
+  { key: 'vol', label: '成交量', kind: 'pane', term: 'volume' },
+  { key: 'rsi', label: 'RSI(14)', kind: 'pane', term: 'rsi' },
+  { key: 'macd', label: 'MACD', kind: 'pane', term: 'macd' },
+  { key: 'kd', label: 'KD(9)', kind: 'pane', term: 'kd' },
+  { key: 'adx', label: 'ADX/DI(14)', kind: 'pane', term: 'adx' },
+  { key: 'atr', label: 'ATR%(14)', kind: 'pane', term: 'atr' },
+  { key: 'cci', label: 'CCI(20)', kind: 'pane', term: 'cci' },
+  { key: 'mfi', label: 'MFI(14)', kind: 'pane', term: 'mfi' },
+  { key: 'obv', label: 'OBV', kind: 'pane', term: 'obv' },
 ];
-const DEFAULT_VIEW = { tf: null, ind: { ema20: true, ema50: true, ema200: false, bb: false, vol: true, rsi: true, macd: false, kd: false } };
+const DEFAULT_VIEW = { tf: null, ind: { ema20: true, ema50: true, vol: true, rsi: true } };
 
 function loadView() {
   try { const v = JSON.parse(localStorage.getItem(VIEW_KEY) || 'null'); if (v && v.ind) return { tf: null, ind: { ...DEFAULT_VIEW.ind, ...v.ind } }; } catch { /* ignore */ }
@@ -26,10 +37,11 @@ function loadView() {
 function saveView(v) { try { localStorage.setItem(VIEW_KEY, JSON.stringify({ ind: v.ind })); } catch { /* ignore */ } }
 
 /** 依目前看得到的 K 線算指標（只用已出現的資料；形成中的那根用它目前的收盤價，和實盤看盤一樣） */
-export function buildIndicators(bars, ind, timeFn) {
+export function buildIndicators(bars, ind, timeFn, tfMs = 3600000) {
   const c = Float64Array.from(bars.map((b) => b.c));
   const h = Float64Array.from(bars.map((b) => b.h));
   const l = Float64Array.from(bars.map((b) => b.l));
+  const v = Float64Array.from(bars.map((b) => b.v));
   const pts = (arr) => { const out = []; for (let i = 0; i < arr.length; i++) if (Number.isFinite(arr[i])) out.push({ time: timeFn(bars[i]), value: arr[i] }); return out; };
   const overlays = [];
   const panes = [];
@@ -42,6 +54,31 @@ export function buildIndicators(bars, ind, timeFn) {
     overlays.push({ key: 'bbL', title: 'BB下', color: '#14b8a6', dashed: true, data: pts(b.lower) });
   }
   const up = cssVar('--up'); const dn = cssVar('--down');
+  const band = (key, b, color, label) => {
+    overlays.push({ key: `${key}U`, title: `${label}上`, color, dashed: true, data: pts(b.upper) });
+    overlays.push({ key: `${key}L`, title: `${label}下`, color, dashed: true, data: pts(b.lower) });
+  };
+  if (ind.kc) band('kc', I.keltner(h, l, c, 20, 10, 2), '#f97316', 'KC');
+  if (ind.don) band('don', I.donchian(h, l, 20), '#64748b', '唐奇安');
+  if (ind.st) {
+    const st = I.supertrend(h, l, c, 10, 3);
+    const data = [];
+    for (let i = 0; i < bars.length; i++) if (Number.isFinite(st.line[i])) data.push({ time: timeFn(bars[i]), value: st.line[i], color: st.dir[i] > 0 ? up : dn });
+    overlays.push({ key: 'st', title: 'ST', color: up, width: 2, data });
+  }
+  if (ind.vwap) overlays.push({ key: 'vwap', title: 'VWAP', color: '#eab308', data: pts(I.vwap(Float64Array.from(bars.map((b) => b.t)), h, l, c, v, tfMs)) });
+  if (ind.fib) {
+    const sw = lastSwing(h, l, 5);
+    if (sw) {
+      const a = Math.min(sw.hi, sw.lo); // 波段起點
+      const H = h[sw.hi]; const L = l[sw.lo];
+      const upLeg = sw.hi > sw.lo; // 低 → 高：回檔位從高點往下量
+      for (const lv of [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1]) {
+        const price = upLeg ? H - (H - L) * lv : L + (H - L) * lv;
+        overlays.push({ key: `fib${lv}`, title: `${+(lv * 100).toFixed(1)}%`, color: lv === 0.618 || lv === 0.382 ? '#a855f7' : '#94a3b8', dashed: true, data: [a, bars.length - 1].map((i) => ({ time: timeFn(bars[i]), value: price })) });
+      }
+    }
+  }
   if (ind.vol) panes.push({ key: 'vol', height: 90, series: [{ key: 'v', type: 'histogram', volume: true, title: '成交量', data: bars.map((b) => ({ time: timeFn(b), value: b.v, color: `${b.c >= b.o ? up : dn}88` })) }] });
   if (ind.rsi) panes.push({ key: 'rsi', height: 110, series: [{ key: 'r', type: 'line', title: 'RSI(14)', color: '#a855f7', data: pts(I.rsi(c, 14)), levels: [{ price: 70, color: dn }, { price: 30, color: up }] }] });
   if (ind.macd) {
@@ -59,7 +96,35 @@ export function buildIndicators(bars, ind, timeFn) {
       { key: 'd', type: 'line', title: 'D', color: '#f59e0b', data: pts(k.d) },
     ] });
   }
+  if (ind.adx) {
+    const a = I.adx(h, l, c, 14);
+    panes.push({ key: 'adx', height: 110, series: [
+      { key: 'a', type: 'line', title: 'ADX(14)', color: '#a855f7', data: pts(a.adx), levels: [{ price: 25, title: '' }] },
+      { key: 'p', type: 'line', title: '+DI', color: up, data: pts(a.plusDI) },
+      { key: 'm', type: 'line', title: '−DI', color: dn, data: pts(a.minusDI) },
+    ] });
+  }
+  if (ind.atr) panes.push({ key: 'atr', height: 90, series: [{ key: 'a', type: 'line', title: 'ATR%(14)', color: '#0ea5e9', data: pts(I.atrPercent(h, l, c, 14)) }] });
+  if (ind.cci) panes.push({ key: 'cci', height: 100, series: [{ key: 'c', type: 'line', title: 'CCI(20)', color: '#14b8a6', data: pts(I.cci(h, l, c, 20)), levels: [{ price: 100, color: dn }, { price: -100, color: up }] }] });
+  if (ind.mfi) panes.push({ key: 'mfi', height: 100, series: [{ key: 'm', type: 'line', title: 'MFI(14)', color: '#f97316', data: pts(I.mfi(h, l, c, v, 14)), levels: [{ price: 80, color: dn }, { price: 20, color: up }] }] });
+  if (ind.obv) panes.push({ key: 'obv', height: 90, series: [{ key: 'o', type: 'line', title: 'OBV', color: '#64748b', data: pts(I.obv(c, v)) }] });
   return { overlays, panes };
+}
+
+/** 最近一段「已確認」的波段（轉折點要等右邊 n 根收盤才確認） */
+export function lastSwing(h, l, n = 5) {
+  let hi = -1; let lo = -1;
+  for (let p = h.length - 1 - n; p >= n && (hi < 0 || lo < 0); p--) {
+    let isH = hi < 0; let isL = lo < 0;
+    for (let k = p - n; k <= p + n && (isH || isL); k++) {
+      if (k === p) continue;
+      if (k < p ? h[k] >= h[p] : h[k] > h[p]) isH = false;
+      if (k < p ? l[k] <= l[p] : l[k] < l[p]) isL = false;
+    }
+    if (isH && hi < 0) hi = p;
+    if (isL && lo < 0 && p !== hi) lo = p;
+  }
+  return hi >= 0 && lo >= 0 && hi !== lo ? { hi, lo } : null;
 }
 
 export function createReplayUI({ el, toast, onAgain }) {
@@ -71,6 +136,8 @@ export function createReplayUI({ el, toast, onAgain }) {
   let view = loadView();
   let form = { margin: null, lev: 1, sl: 0, tp: 0 };
   let panelKind = '';
+  let reviewIdx = null; // 正在看第幾筆交易的回顧
+  let reviewCache = {};
 
   const C = () => (s && s.market === 'tw' ? 'TWD' : 'USDT');
   const stop = () => { if (timer) { clearInterval(timer); timer = 0; } };
@@ -86,6 +153,8 @@ export function createReplayUI({ el, toast, onAgain }) {
     view.tf = session.ds.baseTf;
     if (chart) { chart.destroy(); chart = null; }
     panelKind = '';
+    reviewIdx = null;
+    reviewCache = {};
     shell();
     update();
     el.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -96,7 +165,10 @@ export function createReplayUI({ el, toast, onAgain }) {
     el.innerHTML = `<div class="rp-head"><h2>🎮 模擬下單：${esc(s.S.symbol)}${s.S.name ? ' ' + esc(s.S.name) : ''}</h2><div class="muted small" data-testid="rp-time" id="rp-time"></div></div>
       <div class="rp-toolbar" data-testid="rp-toolbar">
         <div class="rp-tfs" role="radiogroup" aria-label="K 線週期">${tfOptions().map((tf) => `<button type="button" class="btn small" data-rp-tf="${tf}" role="radio" aria-checked="${tf === view.tf}">${TF_LABEL[tf]}</button>`).join('')}</div>
-        <div class="rp-inds">${INDICATORS.map((x) => `<label class="check"><input type="checkbox" data-rp-ind="${x.key}" ${view.ind[x.key] ? 'checked' : ''}> ${esc(x.label)}</label>`).join('')}</div>
+        <details class="rp-indbox" open><summary>指標（勾選疊加，會記住）</summary>
+          <div class="rp-inds"><span class="muted small">主圖：</span>${INDICATORS.filter((x) => x.kind === 'overlay').map((x) => `<label class="check"><input type="checkbox" data-rp-ind="${x.key}" ${view.ind[x.key] ? 'checked' : ''}> <span data-term="${x.term}">${esc(x.label)}</span></label>`).join('')}</div>
+          <div class="rp-inds"><span class="muted small">副圖：</span>${INDICATORS.filter((x) => x.kind === 'pane').map((x) => `<label class="check"><input type="checkbox" data-rp-ind="${x.key}" ${view.ind[x.key] ? 'checked' : ''}> <span data-term="${x.term}">${esc(x.label)}</span></label>`).join('')}</div>
+        </details>
       </div>
       <div id="rp-chart" class="rp-chart"></div>
       <div class="muted small" id="rp-chartnote"></div>
@@ -106,7 +178,9 @@ export function createReplayUI({ el, toast, onAgain }) {
         <div class="card-lite rp-stats" data-testid="rp-stats" id="rp-stats"></div>
       </div>
       <div id="rp-final"></div>
-      <div class="tbl-wrap" style="margin-top:10px"><table class="tbl" data-testid="rp-trades"><thead><tr><th>#</th><th>方向</th><th>進場時間</th><th>進場價</th><th>出場價</th><th>出場原因</th><th>K 數</th><th>損益</th><th>報酬（對保證金）</th></tr></thead><tbody id="rp-tbody"></tbody></table></div>
+      <div id="rp-review"></div>
+      <div id="rp-summary"></div>
+      <div class="tbl-wrap" style="margin-top:10px"><table class="tbl" data-testid="rp-trades"><thead><tr><th>#</th><th>方向</th><th>進場時間</th><th>進場價</th><th>出場價</th><th>出場原因</th><th>K 數</th><th>損益</th><th>報酬（對保證金）</th><th>回顧</th></tr></thead><tbody id="rp-tbody"></tbody></table></div>
       <div class="muted small" style="margin-top:6px">規則和回測相同：只看得到已收盤的 K 線（大週期的最後一根是「形成中」，跟實盤一樣會隨著播放更新）、下單與平倉在<b>下一根${TF_LABEL[ds.baseTf]} K 線的開盤價</b>成交、手續費與不利方向滑價照步驟 1 的設定計算、同一根 K 線同時碰到停損停利一律先算停損、高槓桿會被強制平倉、永續合約計資金費率。鍵盤：→ 下一根、Shift+→ 10 根。這是練習工具，不代表實盤表現。</div>`;
     decorate(el);
   }
@@ -116,7 +190,7 @@ export function createReplayUI({ el, toast, onAgain }) {
     const bars = s.aggregate(tfMs);
     const T = (b) => chartTime(s.ds, b.t);
     const candles = bars.map((b) => ({ time: T(b), open: b.o, high: b.h, low: b.l, close: b.c }));
-    const { overlays, panes } = buildIndicators(bars, view.ind, T);
+    const { overlays, panes } = buildIndicators(bars, view.ind, T, tfMs);
     const up = cssVar('--up'); const dn = cssVar('--down');
     const bt = (idx) => chartTime(s.ds, tfMs > s.ds.baseMs ? s.bucketOf(idx, tfMs) : s.timeOf(idx));
     const markers = [];
@@ -215,15 +289,63 @@ export function createReplayUI({ el, toast, onAgain }) {
     el.querySelector('#rp-final').innerHTML = s.done ? `<div class="note ${st.ret >= 0 ? 'good' : 'bad'}" data-testid="rp-final"><b>模擬結束</b>：從 ${fmtMoney(s.capital)} 變成 ${fmtMoney(st.equity)} ${C()}（${fmtPct(st.ret, 2, true)}），共 ${st.trades} 筆。${opts.random ? `這段行情的起點是 ${esc(fmtStamp(ds, s.timeOf(s.start)))}。` : ''}</div>` : '';
     el.querySelector('#rp-tbody').innerHTML = s.trades.slice().reverse().map((t, i) => `<tr><td>${s.trades.length - i}</td><td class="${t.dir > 0 ? 'pos' : 'neg'}">${t.dir > 0 ? '做多' : '做空'} ${t.lev}×</td>
       <td>${opts.random ? '—' : fmtStamp(ds, t.entryTime)}</td><td>${fmtPrice(t.entryPrice)}</td><td>${fmtPrice(t.exitPrice)}</td><td>${REASON_REPLAY[t.reason] || t.reason}</td><td>${t.bars}</td>
-      <td class="${signClass(t.pnl)}">${fmtMoney(t.pnl, 2, true)}</td><td class="${signClass(t.pnl)}">${fmtPct(t.pnl / t.margin, 1, true)}</td></tr>`).join('') || '<tr><td colspan="9" class="muted">還沒有平倉的交易</td></tr>';
+      <td class="${signClass(t.pnl)}">${fmtMoney(t.pnl, 2, true)}</td><td class="${signClass(t.pnl)}">${fmtPct(t.pnl / t.margin, 1, true)}</td>
+      <td><button type="button" class="btn small" data-rp-review="${s.trades.length - 1 - i}">${qualityBadge(s.trades.length - 1 - i)}</button></td></tr>`).join('') || '<tr><td colspan="10" class="muted">還沒有平倉的交易</td></tr>';
+    renderReview(st);
     drawChart(st);
     if (kind === 'form') preview();
+  }
+
+  const ctx = (st) => ({ S: s.S, cursor: st ? st.cursor : s.cursor, cache: reviewCache });
+  const QUALITY = { good: ['決策良好', 'good', '✅'], ok: ['決策普通', 'warn', '🟡'], poor: ['決策有問題', 'bad', '❌'] };
+  const ICON = { good: '✓', warn: '⚠', bad: '✗', info: '•' };
+  function qualityBadge(i) {
+    const r = reviewTrade(s.trades[i], ctx());
+    return `${QUALITY[r.quality][2]} 看回顧`;
+  }
+
+  /** 單筆回顧卡＋整體回顧 */
+  function renderReview(st) {
+    const box = el.querySelector('#rp-review');
+    const t = reviewIdx !== null ? s.trades[reviewIdx] : null;
+    if (!t) box.innerHTML = '';
+    else {
+      const r = reviewTrade(t, ctx(st));
+      const [ql, qc] = QUALITY[r.quality];
+      const li = (c) => `<li class="rv-${c.level}"><span class="rv-ic" aria-hidden="true">${ICON[c.level]}</span><span>${esc(c.text)}</span></li>`;
+      box.innerHTML = `<div class="card-lite rp-review" data-testid="rp-review">
+        <div class="rp-review-head"><b>第 ${reviewIdx + 1} 筆交易回顧</b>
+          <span class="badge ${qc}" data-testid="rp-review-quality">${ql}</span>
+          <span class="badge ${r.win ? 'good' : 'bad'}">結果：${r.win ? '獲利' : '虧損'}</span>
+          <button type="button" class="btn small ghost" data-rp="review-close" aria-label="關閉回顧">✕</button></div>
+        <div class="note ${r.quality === 'poor' ? 'bad' : r.quality === 'good' ? (r.win ? 'good' : 'info') : 'warn'}">${esc(r.quadrant)}</div>
+        <div class="rv-title">① 下單當下的判斷（只用當時已收盤的 K 線評估，沒有偷看未來）</div>
+        <ul class="rv-list">${r.checks.map(li).join('')}</ul>
+        <div class="rv-title">② 結果與事後檢討</div>
+        <ul class="rv-list">${r.notes.map(li).join('')}</ul>
+        <div class="muted small">標「事後」的是出場後才知道的資訊，只用目前播放到的 K 線，不能拿來責怪當下的決定。這些檢查是常見的交易紀律（經驗法則），不是唯一正解；判斷對錯要看很多筆，不要只看一筆的輸贏。</div>
+      </div>`;
+    }
+    const sm = el.querySelector('#rp-summary');
+    const R = reviewSession(s.trades, ctx(st));
+    if (!R || (R.n < 2 && !s.done)) { sm.innerHTML = ''; return; }
+    const top = R.issues.slice(0, 4);
+    sm.innerHTML = `<details class="card-lite rp-summary" data-testid="rp-summary" ${s.done ? 'open' : ''}><summary><b>整體回顧</b>（${R.n} 筆：決策良好 ${R.goodDecisions}、有問題 ${R.poorDecisions}）</summary>
+      <ul class="rv-list">
+        <li class="rv-info"><span class="rv-ic">•</span><span>賺錢 ${R.wins} 筆、虧損 ${R.n - R.wins} 筆。</span></li>
+        ${R.luckyWins ? `<li class="rv-warn"><span class="rv-ic">⚠</span><span>有 ${R.luckyWins} 筆是「決策有問題卻賺錢」——靠運氣的獲利，不要把它當成成功經驗。</span></li>` : ''}
+        ${R.unluckyLosses ? `<li class="rv-good"><span class="rv-ic">✓</span><span>有 ${R.unluckyLosses} 筆是「決策合理但虧損」——屬於正常的成本，不必因此改掉好習慣。</span></li>` : ''}
+        ${top.map((x) => `<li class="rv-${x.k === 'noSl' || x.k === 'liq' ? 'bad' : 'warn'}"><span class="rv-ic">${x.k === 'noSl' || x.k === 'liq' ? '✗' : '⚠'}</span><span>${esc(x.text)}：${x.n} 筆</span></li>`).join('')}
+        ${!top.length ? '<li class="rv-good"><span class="rv-ic">✓</span><span>沒有發現常見的紀律問題，繼續保持；樣本還少時，結果好壞多半是運氣。</span></li>' : ''}
+      </ul>
+      ${top.length ? `<div class="muted small">最常出現的問題是「${esc(top[0].text)}」，下一輪先專心改這一點。</div>` : ''}
+    </details>`;
   }
 
   function afterStep() {
     const ev = s.lastEvent;
     s.lastEvent = null;
-    if (ev && ev.kind === 'exit') { stop(); toast(`${REASON_REPLAY[ev.trade.reason] || '出場'}：${fmtMoney(ev.trade.pnl, 2, true)} ${C()}（${fmtPct(ev.trade.pnl / ev.trade.margin, 1, true)}）`); }
+    if (ev && ev.kind === 'exit') { reviewIdx = s.trades.length - 1; stop(); toast(`${REASON_REPLAY[ev.trade.reason] || '出場'}：${fmtMoney(ev.trade.pnl, 2, true)} ${C()}（${fmtPct(ev.trade.pnl / ev.trade.margin, 1, true)}）`); }
     if (ev && ev.kind === 'reject') { stop(); toast(ev.text); }
     if (s.done) stop();
     update();
@@ -231,6 +353,8 @@ export function createReplayUI({ el, toast, onAgain }) {
 
   el.addEventListener('click', (e) => {
     if (!s) return;
+    const rv = e.target.closest('[data-rp-review]');
+    if (rv) { reviewIdx = Number(rv.dataset.rpReview); update(); el.querySelector('#rp-review').scrollIntoView({ behavior: 'smooth', block: 'nearest' }); return; }
     const tfb = e.target.closest('[data-rp-tf]');
     if (tfb) { view.tf = tfb.dataset.rpTf; el.querySelectorAll('[data-rp-tf]').forEach((b) => b.setAttribute('aria-checked', String(b.dataset.rpTf === view.tf))); if (chart) { chart.destroy(); chart = null; } update(); return; }
     const d = e.target.closest('[data-rp-dir]');
@@ -243,7 +367,8 @@ export function createReplayUI({ el, toast, onAgain }) {
       else if (act === 'place') { s.place({ dir, margin: form.margin, lev: form.lev, sl: form.sl, tp: form.tp }); update(); }
       else if (act === 'cancel') { s.cancel(); update(); }
       else if (act === 'close') { s.close(); update(); }
-      else if (act === 'reveal') { stop(); s.reveal(); s.lastEvent = null; update(); }
+      else if (act === 'reveal') { stop(); const n0 = s.trades.length; s.reveal(); s.lastEvent = null; if (s.trades.length > n0) reviewIdx = s.trades.length - 1; update(); }
+      else if (act === 'review-close') { reviewIdx = null; update(); }
       else if (act === 'auto') {
         if (timer) { stop(); update(); } else { timer = setInterval(() => { s.step(1); afterStep(); }, 350); update(); }
       } else if (act === 'again') { stop(); onAgain(); }

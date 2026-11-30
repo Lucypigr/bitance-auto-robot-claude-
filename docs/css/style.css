@@ -345,3 +345,17 @@ body.tut-open { overflow: hidden; }
 .rp-tfs .btn[aria-checked="true"] { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
 .rp-inds { display: flex; gap: 4px 10px; flex-wrap: wrap; font-size: 13px; }
 .rp-chart { width: 100%; height: 360px; position: relative; }
+.rp-indbox > summary { cursor: pointer; font-size: 13px; color: var(--muted); }
+.rp-indbox .rp-inds { margin-top: 4px; }
+.rp-review, .rp-summary { margin-top: 10px; }
+.rp-review-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 8px; }
+.rp-review-head [data-rp="review-close"] { margin-left: auto; }
+.rv-title { font-weight: 600; margin: 10px 0 4px; font-size: 14px; }
+.rv-list { list-style: none; padding: 0; margin: 4px 0 8px; display: grid; gap: 4px; }
+.rv-list li { display: flex; gap: 8px; line-height: 1.5; font-size: 14px; }
+.rv-ic { flex: 0 0 1.2em; font-weight: 700; text-align: center; }
+.rv-good .rv-ic { color: var(--up); }
+.rv-warn .rv-ic { color: var(--warn); }
+.rv-bad .rv-ic { color: var(--down); }
+.rv-info .rv-ic { color: var(--muted); }
+.rp-summary > summary { cursor: pointer; }
