@@ -133,7 +133,8 @@ export class ReplaySession {
 
   /** 平倉：下一根開盤成交 */
   close() {
-    if (this.pending) { this.pending = null; return; }
+    if (this.pending && !this.pos) { this.pending = null; return; }
+    if (this.pending && this.pending.reverse) this.pending = null; // 取消反手的開倉部分
     if (this.pos && this.pos.closeAt === null) this.pos.closeAt = this.cursor + 1;
   }
 
@@ -142,8 +143,12 @@ export class ReplaySession {
     const p = this.pos;
     const cfg = { ...p.cfg };
     if (p.closeAt !== null) cfg.maxBars = p.closeAt - p.k;
+    cfg.mods = p.mods || [];
     return simulateOneTrade(this.ds, this.S, cfg, p.k, this.cursor + 1, this.cash);
   }
+
+  /** 開倉中的持倉在目前這根收盤時的狀態（step 時算好，給 AI 讀，不用重算） */
+  get current() { return this.pos ? this._cur || null : null; }
 
   /** 往前播放 n 根；遇到持倉被平掉（停損、停利、清算、手動平倉）就停下來，讓使用者看清楚 */
   step(n = 1, { stopOnExit = true } = {}) {
@@ -151,37 +156,122 @@ export class ReplaySession {
     for (let s = 0; s < n && !this.done; s++) {
       this.cursor++;
       moved++;
-      if (this.pending) {
+      let exited = false;
+      let openNet = 0;
+      const settle = (r) => {
+        const t = { ...r.trade, manual: r.trade.reason === 'time', order: this.pos.order };
+        this.cash += r.net;
+        this.trades.push(t);
+        this.pos = null;
+        this._cur = null;
+        this.lastEvent = { kind: 'exit', trade: t };
+        exited = true;
+      };
+      // 1) 原本的持倉（含「下一根開盤平倉／反手」）
+      if (this.pos) {
+        const r = this.evalPos();
+        if (r.trade.reason !== 'end' || this.done) settle(r);
+        else { openNet = r.net; this._cur = r.trade; }
+      }
+      // 2) 掛單在這根開盤成交（反手時，舊倉已在上一步平掉）
+      if (this.pending && !this.pos) {
         const cfg = this.cfgOf(this.pending);
-        this.pos = { k: this.cursor, order: this.pending, cfg, closeAt: null };
+        this.pos = { k: this.cursor, order: this.pending, cfg, closeAt: null, mods: [] };
         this.pending = null;
         const r = this.evalPos();
         if (!r) { // 買不起（台股整股）或漲停鎖死
           this.pos = null;
           this.lastEvent = { kind: 'reject', text: '沒有成交（金額不夠買 1 股，或開盤漲停鎖死）' };
-          this.eq.push(this.cash);
-          if (stopOnExit) break;
-          continue;
-        }
+        } else if (r.trade.reason !== 'end' || this.done) settle(r);
+        else { openNet = r.net; this._cur = r.trade; }
       }
-      let openNet = 0;
-      if (this.pos) {
-        const r = this.evalPos();
-        if (r.trade.reason !== 'end' || this.done) {
-          const t = { ...r.trade, manual: r.trade.reason === 'time', order: this.pos.order };
-          this.cash += r.net;
-          this.trades.push(t);
-          this.pos = null;
-          this.lastEvent = { kind: 'exit', trade: t };
-          this.eq.push(this.cash);
-          if (stopOnExit) break;
-          continue;
-        }
-        openNet = r.net;
-      }
-      this.eq.push(this.cash + openNet);
+      this.eq.push(this.cash + (this.pos ? openNet : 0));
+      if (this.onBar) this.onBar(this);
+      if (exited && stopOnExit) break;
     }
     return moved;
+  }
+
+  // ---- 持倉中途調整：都在「下一根開盤」生效（和真的看盤一樣，看到這根收盤才決定） ----
+  _mod(m) {
+    if (!this.pos || this.pos.closeAt !== null) throw new Error('目前沒有可以調整的持倉');
+    if (this.done) throw new Error('已經播放到最後一根');
+    const j = this.cursor + 1;
+    if ((m.kind === 'sl' || m.kind === 'tp')) this.pos.mods = this.pos.mods.filter((x) => !(x.j === j && x.kind === m.kind));
+    this.pos.mods.push({ ...m, j });
+  }
+
+  /** 改停損／停利「價格」（0 或空白＝取消）；檢查方向是否合理 */
+  modify({ slPrice, tpPrice }) {
+    const cur = this.current;
+    const price = this.S.c[this.cursor];
+    const d = this.pos && this.pos.order.dir === 'long' ? 1 : -1;
+    const P = (x) => String(Number(x.toPrecision(6)));
+    if (slPrice !== undefined) {
+      const p = Number(slPrice) || 0;
+      if (p > 0 && (d > 0 ? p >= price : p <= price)) throw new Error(`${d > 0 ? '做多' : '做空'}的停損價要${d > 0 ? '低於' : '高於'}目前價格 ${P(price)}（不然下一根開盤就會直接停損）`);
+      this._mod({ kind: 'sl', price: p });
+    }
+    if (tpPrice !== undefined) {
+      const p = Number(tpPrice) || 0;
+      if (p > 0 && (d > 0 ? p <= price : p >= price)) throw new Error(`${d > 0 ? '做多' : '做空'}的停利價要${d > 0 ? '高於' : '低於'}目前價格 ${P(price)}`);
+      this._mod({ kind: 'tp', price: p });
+    }
+    return cur;
+  }
+
+  /** 停損移到成本價（保本） */
+  breakeven() {
+    const cur = this.current;
+    if (!cur) throw new Error('目前沒有持倉');
+    const avg = cur.avgNow || cur.entryPrice;
+    const d = this.pos.order.dir === 'long' ? 1 : -1;
+    if (d * (this.S.c[this.cursor] - avg) <= 0) throw new Error('目前還沒有浮盈：把停損移到成本價會馬上被觸發。等價格往有利方向走之後再按「保本」');
+    this.modify({ slPrice: avg });
+  }
+
+  /** 減倉（市價，下一根開盤成交），frac＝要平掉的比例 */
+  reduce(frac = 0.5) { this._mod({ kind: 'reduce', frac }); }
+
+  /** 加碼（市價，下一根開盤成交），margin＝追加的保證金 */
+  add(margin) {
+    const m = Number(margin);
+    if (!(m > 0)) throw new Error('請輸入加碼金額');
+    const cur = this.current;
+    const used = cur ? cur.marginNow || cur.margin : 0;
+    if (m + used > this.cash + 1e-9) throw new Error(`加碼後的保證金超過可用資金（還能加約 ${Math.max(0, this.cash - used).toFixed(2)}）`);
+    this._mod({ kind: 'add', margin: m });
+  }
+
+  /** 反手：下一根開盤先平掉現在的倉位，同時以相反方向開倉（投入金額、槓桿沿用，停損停利可另外指定） */
+  reverse({ sl = 0, tp = 0, margin } = {}) {
+    if (!this.pos) throw new Error('目前沒有持倉可以反手');
+    if (this.market !== 'perp') throw new Error(this.market === 'tw' ? '台股不能做空' : '現貨不能做空（請改用 USDT 永續合約）');
+    const o = this.pos.order;
+    const next = { dir: o.dir === 'long' ? 'short' : 'long', margin: Math.min(margin || o.margin, this.cash), lev: o.lev, sl: Number(sl) || 0, tp: Number(tp) || 0 };
+    this.close();
+    this.pending = { ...next, placedAt: this.cursor, reverse: true };
+  }
+
+  /**
+   * 快轉到 target（不需要每根決策時用，例如揭曉結果、只會抱著不動的對手）：
+   * 持倉只模擬一次到 target，結果和逐根 step 完全相同，但快很多（一個月 5 分 K 也不會卡）
+   */
+  fastForward(target = this.end) {
+    target = Math.min(target, this.end);
+    while (this.cursor < target) {
+      if (this.pending || (this.onBar && this.onBarActive && this.onBarActive())) { this.step(1, { stopOnExit: false }); continue; }
+      if (!this.pos) { while (this.cursor < target) { this.cursor++; this.eq.push(this.cash); } break; }
+      const p = this.pos;
+      const cfg = { ...p.cfg, mods: p.mods || [] };
+      if (p.closeAt !== null) cfg.maxBars = p.closeAt - p.k;
+      const marks = new Map();
+      const r = simulateOneTrade(this.ds, this.S, cfg, p.k, target + 1, this.cash, (j, net) => marks.set(j, net));
+      const stopAt = r.trade.reason !== 'end' || target === this.end ? r.exitIdx : target;
+      for (let j = this.cursor + 1; j < stopAt; j++) this.eq.push(this.cash + marks.get(j));
+      this.cursor = Math.max(this.cursor, stopAt - 1);
+      this.step(1, { stopOnExit: false }); // 出場（或 target）那一根照一般規則結算
+    }
   }
 
   /** 到目前為止的最大回撤（以每根收盤後的淨值計） */
@@ -193,7 +283,7 @@ export class ReplaySession {
 
   /** 直接揭曉：一路播放到資料結束（持倉會在停損停利觸發時出場，否則以最後一根收盤結算） */
   reveal() {
-    while (!this.done) this.step(1, { stopOnExit: false });
+    this.fastForward(this.end);
   }
 
   /** 目前狀態：可用資金、持倉的即時損益（若現在平倉）等 */
@@ -208,13 +298,21 @@ export class ReplaySession {
       const d = t.dir;
       equity = this.cash + r.net;
       open = {
-        dir: d, entryIdx: t.entryIdx, entryPrice: t.entryPrice, qty: t.qty, margin: t.margin, lev: t.lev, notional: t.notional,
-        pnl: r.net, roe: r.net / t.margin, fee: t.fee, funding: t.funding,
-        liqPrice: this.market === 'perp' ? t.entryPrice * (1 - d * t.liqDist) : null,
-        slPrice: this.pos.order.sl > 0 ? t.entryPrice * (1 - (d * this.pos.order.sl) / 100) : null,
-        tpPrice: this.pos.order.tp > 0 ? t.entryPrice * (1 + (d * this.pos.order.tp) / 100) : null,
+        dir: d, entryIdx: t.entryIdx, entryPrice: t.entryPrice, avgPrice: t.avgNow, qty: t.qtyNow, margin: t.marginNow, lev: t.lev, notional: t.qtyNow * t.avgNow,
+        pnl: r.net, roe: r.net / t.marginNow, fee: t.fee, funding: t.funding,
+        liqPrice: this.market === 'perp' ? t.liqNow : null,
+        slPrice: t.slNow > 0 ? t.slNow : null,
+        tpPrice: t.tpNow > 0 ? t.tpNow : null,
+        legs: t.legs || [],
+        queued: this.pos.mods.filter((m) => m.j > this.cursor),
+        reversing: !!(this.pending && this.pending.reverse),
         closing: this.pos.closeAt !== null, bars: this.cursor - t.entryIdx + 1,
       };
+      // 已送出、下一根才生效的停損／停利（畫面上先顯示新的價格）
+      for (const m of open.queued) {
+        if (m.kind === 'sl') open.slNext = m.price > 0 ? m.price : 0;
+        if (m.kind === 'tp') open.tpNext = m.price > 0 ? m.price : 0;
+      }
     }
     const closed = this.trades;
     const wins = closed.filter((t) => t.pnl > 0).length;

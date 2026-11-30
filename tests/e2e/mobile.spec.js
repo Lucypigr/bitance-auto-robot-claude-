@@ -59,7 +59,7 @@ test('手機：模擬下單畫面不橫向捲動，可下單與播放', async ({
 test('手機：對戰 AI 畫面不橫向捲動', async ({ page }) => {
   await page.goto('/index.html');
   await page.locator('#tab-arena').click();
-  await page.selectOption('#ar-offset', '12h');
+  await page.selectOption('#ar-start', 'latest');
   await page.locator('#btn-arena').click();
   const box = page.getByTestId('arena');
   await expect(box.getByTestId('arena-board')).toBeVisible({ timeout: 60000 });
