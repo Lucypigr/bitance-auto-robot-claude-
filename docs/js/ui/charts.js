@@ -1,5 +1,5 @@
 // 圖表：TradingView Lightweight Charts（已隨專案一起放在 vendor/，不需要連外部 CDN）
-import { createChart, CandlestickSeries, LineSeries, AreaSeries, createSeriesMarkers, ColorType, CrosshairMode, LineStyle } from '../../vendor/lightweight-charts.mjs';
+import { createChart, CandlestickSeries, LineSeries, AreaSeries, HistogramSeries, createSeriesMarkers, ColorType, CrosshairMode, LineStyle } from '../../vendor/lightweight-charts.mjs';
 
 const live = new Set();
 
@@ -92,4 +92,64 @@ export function lineChart(el, { series, markers = {} }) {
 
 export function destroyAll() {
   for (const h of [...live]) h.destroy();
+}
+
+/**
+ * 看盤用的圖：主圖 K 線＋疊加指標（均線、布林），下方可加多個副圖（成交量、RSI、MACD…）。
+ * update() 可以重複呼叫：結構（有哪些指標）沒變就只更新資料，保留使用者的縮放與捲動位置。
+ *  candles: [{time, open, high, low, close}]
+ *  overlays: [{key, title, color, data:[{time,value}], dashed?}]
+ *  panes: [{key, height, series:[{key, type:'line'|'histogram', title, color, data, levels?:[{price,color,title}]}]}]
+ *  priceLines: [{price, color, title}]（畫在 K 線上，例如進場價、停損、停利）
+ */
+export function tradingChart(el) {
+  let struct = null;
+  const handle = { el, chart: null, destroy() { live.delete(handle); struct = null; if (handle.chart) { try { handle.chart.remove(); } catch { /* ignore */ } handle.chart = null; } } };
+  let candle = null;
+  let marks = null;
+  let series = {};
+  let lines = [];
+  const build = (overlays, panes, hideTime) => {
+    if (handle.chart) { try { handle.chart.remove(); } catch { /* ignore */ } }
+    el.innerHTML = '';
+    el.style.height = `${360 + panes.reduce((a, p) => a + (p.height || 120), 0)}px`;
+    const chart = createChart(el, { ...themeOptions(), autoSize: true, localization: { locale: 'zh-TW', ...(hideTime ? { timeFormatter: () => '' } : {}) }, ...(hideTime ? { timeScale: { ...themeOptions().timeScale, visible: false } } : {}) });
+    handle.chart = chart;
+    const up = () => cssVar('--up');
+    const down = () => cssVar('--down');
+    candle = chart.addSeries(CandlestickSeries, { upColor: up(), downColor: down(), borderUpColor: up(), borderDownColor: down(), wickUpColor: up(), wickDownColor: down() });
+    handle.restyle = () => candle.applyOptions({ upColor: up(), downColor: down(), borderUpColor: up(), borderDownColor: down(), wickUpColor: up(), wickDownColor: down() });
+    marks = createSeriesMarkers(candle, []);
+    series = {};
+    lines = [];
+    for (const o of overlays) series[o.key] = chart.addSeries(LineSeries, { color: o.color, lineWidth: o.width || 1, lineStyle: o.dashed ? LineStyle.Dashed : LineStyle.Solid, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false, title: o.title || '' });
+    panes.forEach((p, i) => {
+      for (const s of p.series) {
+        const opt = { color: s.color, priceLineVisible: false, lastValueVisible: true, title: s.title || '' };
+        const ser = s.type === 'histogram' ? chart.addSeries(HistogramSeries, { ...opt, priceFormat: s.volume ? { type: 'volume' } : undefined }, i + 1) : chart.addSeries(LineSeries, { ...opt, lineWidth: 1 }, i + 1);
+        for (const lv of s.levels || []) ser.createPriceLine({ price: lv.price, color: lv.color || cssVar('--muted'), lineStyle: LineStyle.Dashed, lineWidth: 1, axisLabelVisible: false, title: lv.title || '' });
+        series[`${p.key}:${s.key}`] = ser;
+      }
+    });
+    // 用比例分配高度（建立當下容器可能還沒有尺寸，setHeight 會失效）
+    try { const ps = chart.panes(); ps[0].setStretchFactor(360); panes.forEach((p, i) => ps[i + 1] && ps[i + 1].setStretchFactor(p.height || 120)); } catch { /* ignore */ }
+    live.add(handle);
+  };
+  handle.update = ({ candles, overlays = [], panes = [], markers = [], priceLines = [], visible = 150, hideTime = false }) => {
+    const key = JSON.stringify([overlays.map((o) => o.key), panes.map((p) => [p.key, p.series.map((s) => s.key)]), hideTime]);
+    const fresh = key !== struct;
+    let atEnd = true;
+    if (!fresh) { try { atEnd = handle.chart.timeScale().scrollPosition() > -3; } catch { /* ignore */ } }
+    if (fresh) { build(overlays, panes, hideTime); struct = key; }
+    candle.setData(candles);
+    for (const o of overlays) series[o.key].setData(o.data);
+    for (const p of panes) for (const s of p.series) series[`${p.key}:${s.key}`].setData(s.data);
+    marks.setMarkers(markers);
+    for (const l of lines) { try { candle.removePriceLine(l); } catch { /* ignore */ } }
+    lines = priceLines.map((pl) => candle.createPriceLine({ price: pl.price, color: pl.color, lineStyle: LineStyle.Dashed, lineWidth: 1, axisLabelVisible: true, title: pl.title || '' }));
+    const ts = handle.chart.timeScale();
+    if (fresh) ts.setVisibleLogicalRange({ from: Math.max(0, candles.length - visible), to: candles.length + 3 });
+    else if (atEnd) ts.scrollToRealTime();
+  };
+  return handle;
 }

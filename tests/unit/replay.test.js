@@ -106,3 +106,29 @@ test('起點：依回推時間換算根數；資料不夠時說明要調多長�
   const daily = mkDs(flat(100, n), { baseMs: 86400000 }).ds;
   assert.throws(() => replayStart(daily, 0, '12h'), /執行週期太大/);
 });
+
+test('合成大週期 K 線：OHLCV 正確、只到目前這一根、最後一根標示形成中；改未來資料不影響', () => {
+  const H = 3600000;
+  const bars = Array.from({ length: 30 }, (_, i) => [100 + i, 101 + i, 99 + i, 100.5 + i]);
+  const { ds } = mkDs(bars); // 1h，t0 = 0（UTC 00:00）
+  const s = new ReplaySession({ ds, si: 0, start: 9, capital: 1000, costs: C0 });
+  const k4 = s.aggregate(4 * H);
+  assert.equal(k4.length, 3); // 0–3、4–7、8–9（形成中）
+  assert.deepEqual([k4[0].o, k4[0].h, k4[0].l, k4[0].c], [100, 104, 99, 103.5]);
+  assert.equal(k4[0].partial, false);
+  assert.equal(k4[2].partial, true);
+  assert.equal(k4[2].c, 109.5, '形成中的那根收盤＝目前這一根的收盤');
+  assert.equal(k4[2].h, 110);
+  near(k4[0].v, 400);
+  const same = s.aggregate(H);
+  assert.equal(same.length, 10);
+  assert.equal(same.at(-1).i0, 9);
+  // 改動 cursor 之後的資料，合成結果不變（沒有偷看）
+  ds.symbols[0].h[11] = 9999;
+  assert.deepEqual(s.aggregate(4 * H).map((b) => b.h), k4.map((b) => b.h));
+  s.step(2); // cursor 11 → 8–11 走完
+  const after = s.aggregate(4 * H);
+  assert.equal(after[2].partial, false);
+  assert.equal(after[2].h, 9999);
+  assert.equal(s.bucketOf(11, 4 * H), 8 * H);
+});

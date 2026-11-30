@@ -851,6 +851,19 @@ test('模擬下單：回到半天前、下單、一根一根播放看損益、�
   const box = page.getByTestId('replay');
   await expect(box).toBeVisible({ timeout: 60000 });
   await expect(box.getByTestId('rp-time')).toContainText('之後還有 12 根');
+  // 看盤工具列：切換週期、加指標（不偷看未來：大週期最後一根是形成中）
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await expect(box.getByTestId('rp-toolbar').locator('[data-rp-tf]')).toHaveCount(3); // 1h／4h／1d
+  await box.locator('[data-rp-tf="4h"]').click();
+  await expect(box.locator('#rp-chartnote')).toContainText('4 小時');
+  await box.locator('[data-rp-ind="macd"]').check();
+  await box.locator('[data-rp-ind="bb"]').check();
+  await box.locator('[data-rp-ind="kd"]').check();
+  await expect(box.locator('#rp-chart canvas').first()).toBeVisible();
+  await box.locator('[data-rp-tf="1h"]').click();
+  await expect(box.locator('#rp-chartnote')).toContainText('1 小時');
+  expect(errors).toEqual([]);
   // 下單：做多 100、1 倍、不設停損（測試資料波動大，避免第一根就出場）
   await box.locator('#rp-margin').fill('100');
   await box.locator('#rp-lev').fill('1');
