@@ -841,3 +841,46 @@ test('自動搜尋：停損停利單位選「本金 %」，用預設比例搜尋
   await expect(page.getByTestId('champ-netReturn')).toBeVisible({ timeout: 90000 });
   await expect(page.locator('#r-champions')).toContainText('%本金');
 });
+
+test('模擬下單：回到半天前、下單、一根一根播放看損益、平倉、揭曉；隨機模式隱藏日期', async ({ page }) => {
+  await page.goto('/index.html');
+  await page.locator('#tab-replay').click();
+  await expect(page.locator('#pane-replay')).toBeVisible();
+  await expect(page.locator('#rp-symbol option')).toHaveCount(2);
+  await page.locator('#btn-replay').click();
+  const box = page.getByTestId('replay');
+  await expect(box).toBeVisible({ timeout: 60000 });
+  await expect(box.getByTestId('rp-time')).toContainText('之後還有 12 根');
+  // 下單：做多 100、1 倍、不設停損（測試資料波動大，避免第一根就出場）
+  await box.locator('#rp-margin').fill('100');
+  await box.locator('#rp-lev').fill('1');
+  await box.locator('#rp-sl').fill('0');
+  await box.locator('[data-rp="place"]').click();
+  await expect(box.getByTestId('rp-pending')).toContainText('下一根 K 線開盤價成交');
+  await box.locator('[data-rp="step"][data-n="1"]').click();
+  await expect(box.getByTestId('rp-position')).toBeVisible();
+  await expect(box.getByTestId('rp-pnl')).toContainText('USDT');
+  await expect(box.getByTestId('rp-time')).toContainText('之後還有 11 根');
+  // 鍵盤 → 也能播放
+  await page.keyboard.press('ArrowRight');
+  await expect(box.getByTestId('rp-time')).toContainText('之後還有 10 根');
+  // 若還在持倉就手動平倉
+  if (await box.locator('[data-rp="close"]').count()) {
+    await box.locator('[data-rp="close"]').click();
+    await box.locator('[data-rp="step"][data-n="1"]').click();
+  }
+  await expect(box.getByTestId('rp-trades').locator('tbody tr').first()).not.toContainText('還沒有平倉');
+  await expect(box.getByTestId('rp-stats')).toContainText('已平倉筆數');
+  // 超過資金會被擋
+  await box.locator('#rp-margin').fill('999999');
+  await box.locator('[data-rp="place"]').click();
+  await expect(page.locator('#toast')).toContainText('超過可用資金');
+  // 揭曉
+  await box.locator('[data-rp="reveal"]').click();
+  await expect(box.getByTestId('rp-final')).toContainText('模擬結束');
+  await expect(box.locator('[data-rp="place"]')).toBeDisabled();
+  // 隨機模式：日期隱藏
+  await page.selectOption('#rp-offset', 'random');
+  await page.locator('#btn-replay').click();
+  await expect(box.getByTestId('rp-time')).toContainText('隨機模式');
+});

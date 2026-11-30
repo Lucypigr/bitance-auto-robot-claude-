@@ -8,7 +8,8 @@ export const ENDPOINTS = {
 };
 const PATHS = {
   spot: { info: '/api/v3/exchangeInfo?symbolStatus=TRADING', ticker: '/api/v3/ticker/24hr', klines: '/api/v3/klines', limit: 1000 },
-  perp: { info: '/fapi/v1/exchangeInfo', ticker: '/fapi/v1/ticker/24hr', klines: '/fapi/v1/klines', mark: '/fapi/v1/markPriceKlines', funding: '/fapi/v1/fundingRate', limit: 1500 },
+  // 永續 K 線：limit 500～1000 的權重是 5，超過 1000 是 10 → 每頁 1000 根最省額度
+  perp: { info: '/fapi/v1/exchangeInfo', ticker: '/fapi/v1/ticker/24hr', klines: '/fapi/v1/klines', mark: '/fapi/v1/markPriceKlines', funding: '/fapi/v1/fundingRate', limit: 1000 },
 };
 
 /** 幣種排序：volume＝24h 成交額、gain＝24h 漲幅由高到低、loss＝24h 跌幅由大到小 */
@@ -61,6 +62,20 @@ const sleep = (ms, signal) =>
     if (signal) signal.addEventListener('abort', () => { clearTimeout(id); reject(new BinanceError('已取消', 'abort')); }, { once: true });
   });
 
+/**
+ * 每個請求在幣安算多少「權重」（每分鐘有上限：現貨 6000、永續 2400，超過就會被 429 擋下）。
+ * 數字取自幣安 API 文件；不確定的用 1。
+ */
+export function requestWeight(market, path) {
+  if (path.includes('/klines') || path.includes('/markPriceKlines')) return market === 'perp' ? 5 : 2;
+  if (path.includes('/ticker/24hr')) return market === 'perp' ? 40 : 80;
+  if (path.includes('/exchangeInfo')) return market === 'perp' ? 1 : 20;
+  return 1;
+}
+export const WEIGHT_LIMIT = { spot: 6000, perp: 2400 };
+/** 主動放慢：只用上限的一部分，避免和其他分頁／程式一起用時被擋 */
+export const WEIGHT_BUDGET = { spot: 3000, perp: 1400 };
+
 /** 簡單的並行限制 */
 export class Limiter {
   constructor(n) { this.n = n; this.active = 0; this.q = []; }
@@ -76,13 +91,38 @@ export class Limiter {
 }
 
 export class BinanceClient {
-  constructor({ fetchImpl, concurrency = 4, retries = 4, backoffMs = 800, endpoints = ENDPOINTS } = {}) {
+  constructor({ fetchImpl, concurrency = 4, retries = 4, backoffMs = 800, endpoints = ENDPOINTS, budget = WEIGHT_BUDGET, clock = () => Date.now(), sleepFn = sleep } = {}) {
     this.fetch = fetchImpl || ((...a) => globalThis.fetch(...a));
     this.limiter = new Limiter(concurrency);
     this.retries = retries;
     this.backoffMs = backoffMs;
     this.endpoints = endpoints;
     this.good = { spot: 0, perp: 0 }; // 目前可用的端點索引
+    // 權重桶：每分鐘補滿 budget；開始時是滿的（少量請求不會被拖慢）
+    this.budget = budget;
+    this.clock = clock;
+    this.sleep = sleepFn;
+    this.bucket = { spot: { tokens: budget.spot, t: clock() }, perp: { tokens: budget.perp, t: clock() } };
+    this.pauseUntil = { spot: 0, perp: 0 };
+    this.onStatus = null; // ({kind:'rate'|'throttle', waitMs, market}) → 給介面顯示「正在等待」
+  }
+
+  /** 依權重排隊：桶裡額度不夠就等；被幣安擋過就全體暫停到指定時間 */
+  async take(market, weight, signal) {
+    const b = this.bucket[market];
+    const per = this.budget[market];
+    if (!(per > 0) || !Number.isFinite(per)) return;
+    for (;;) {
+      const now = this.clock();
+      const pause = this.pauseUntil[market] - now;
+      if (pause > 0) { await this.sleep(pause, signal); continue; }
+      b.tokens = Math.min(per, b.tokens + ((now - b.t) * per) / 60000);
+      b.t = now;
+      if (b.tokens >= weight) { b.tokens -= weight; return; }
+      const wait = Math.ceil(((weight - b.tokens) * 60000) / per);
+      if (wait > 1500 && this.onStatus) this.onStatus({ kind: 'throttle', waitMs: wait, market });
+      await this.sleep(wait, signal);
+    }
   }
 
   async getJson(market, path, signal) {
@@ -90,11 +130,14 @@ export class BinanceClient {
     let lastErr;
     for (let bi = 0; bi < bases.length; bi++) {
       const base = bases[(this.good[market] + bi) % bases.length];
-      for (let attempt = 0; attempt <= this.retries; attempt++) {
+      for (let attempt = 0; attempt <= this.retries + 2; attempt++) {
         if (signal && signal.aborted) throw new BinanceError('已取消', 'abort');
         let res;
         try {
-          res = await this.limiter.run(() => this.fetch(base + path, { signal }));
+          res = await this.limiter.run(async () => {
+            await this.take(market, requestWeight(market, path), signal);
+            return this.fetch(base + path, { signal });
+          });
         } catch (e) {
           if (signal && signal.aborted) throw new BinanceError('已取消', 'abort');
           lastErr = new BinanceError('無法連線到 Binance（網路問題或被瀏覽器阻擋）', 'network');
@@ -103,6 +146,13 @@ export class BinanceClient {
         }
         if (res.ok) {
           this.good[market] = (this.good[market] + bi) % bases.length;
+          // 幣安有回報「這一分鐘已用的權重」時，接近上限就先停到下一分鐘
+          const used = Number(res.headers && res.headers.get && res.headers.get('x-mbx-used-weight-1m'));
+          if (used > WEIGHT_LIMIT[market] * 0.8) {
+            const now = this.clock();
+            this.pauseUntil[market] = Math.max(this.pauseUntil[market], now - (now % 60000) + 61000);
+            if (this.onStatus) this.onStatus({ kind: 'throttle', waitMs: this.pauseUntil[market] - now, market });
+          }
           return res.json();
         }
         if (res.status === 451 || res.status === 403) {
@@ -111,9 +161,14 @@ export class BinanceClient {
         }
         if (res.status === 429 || res.status === 418) {
           const ra = Number(res.headers && res.headers.get && res.headers.get('Retry-After'));
-          lastErr = new BinanceError('Binance 請求過於頻繁，正在等待後重試', 'rate', res.status);
-          await sleep(Math.min(30000, (ra > 0 ? ra * 1000 : this.backoffMs * 2 ** attempt)), signal);
-          continue;
+          lastErr = new BinanceError('Binance 請求過於頻繁（已自動重試多次仍被擋）。請稍等一兩分鐘再試，或縮短資料長度、減少幣種。', 'rate', res.status);
+          // 全體暫停（不只這一個請求），避免其他同時進行的請求繼續撞牆；418 代表被暫時封鎖，等更久
+          const wait = Math.min(res.status === 418 ? 120000 : 60000, ra > 0 ? ra * 1000 : Math.max(5000, this.backoffMs * 2 ** (attempt + 2)));
+          this.pauseUntil[market] = Math.max(this.pauseUntil[market], this.clock() + wait);
+          this.bucket[market].tokens = 0;
+          if (this.onStatus) this.onStatus({ kind: 'rate', waitMs: wait, market });
+          if (attempt < this.retries + 2) { await this.sleep(wait, signal); continue; }
+          break;
         }
         if (res.status >= 500) {
           lastErr = new BinanceError('Binance 伺服器暫時異常（HTTP ' + res.status + '）', 'network', res.status);
@@ -147,7 +202,7 @@ export class BinanceClient {
   }
 
   /** 抓 K 線（自動分頁）。只保留「已收盤」的 K 線。 */
-  async klines(market, symbol, interval, startTime, endTime, { signal, kind = 'klines', now = Date.now() } = {}) {
+  async klines(market, symbol, interval, startTime, endTime, { signal, kind = 'klines', now = Date.now(), onPage } = {}) {
     const P = PATHS[market];
     const ms = TF_MS[interval];
     const rows = [];
@@ -157,6 +212,7 @@ export class BinanceClient {
       const page = await this.getJson(market, path, signal);
       if (!Array.isArray(page) || page.length === 0) break;
       for (const r of page) rows.push(r);
+      if (onPage) onPage();
       const lastOpen = page[page.length - 1][0];
       cursor = lastOpen + ms;
       if (page.length < P.limit || cursor > endTime) break;
@@ -320,7 +376,7 @@ const FK = ['t', 'rate', 'mark'];
  * 載入回測所需的全部資料。
  * @returns {{market, baseTf, windowStart, endTime, symbols:[{symbol, klines, mark, funding}], warnings:string[]}}
  */
-export async function loadMarketData(client, store, { market, symbols, baseTf, tfs, days, useMark = true, onProgress, signal, now = Date.now() }) {
+export async function loadMarketData(client, store, { market, symbols, baseTf, tfs, days, useMark = true, onProgress, onStatus, signal, now = Date.now() }) {
   const baseMs = TF_MS[baseTf];
   const endTime = alignDown(now, baseMs);
   const windowStart = alignDown(endTime - days * DAY, baseMs);
@@ -334,9 +390,22 @@ export async function loadMarketData(client, store, { market, symbols, baseTf, t
       jobs.push({ symbol, kind: 'funding' });
     }
   }
+  // 進度以「頁」計：每頁最多 1000 根（已在快取裡的部分不用下載，完成時直接補滿）
+  const P = PATHS[market];
+  const estPages = (job) => (job.kind === 'funding' ? Math.max(1, Math.ceil(((endTime - windowStart) / 28800000) / 1000)) : Math.max(1, Math.ceil(((endTime - windowStart) / TF_MS[job.tf] + WARMUP_BARS) / P.limit)));
+  for (const j of jobs) j.est = estPages(j);
+  const totalPages = jobs.reduce((a, j) => a + j.est, 0);
+  const totalWeight = jobs.reduce((a, j) => a + j.est * (j.kind === 'funding' ? 1 : requestWeight(market, '/klines')), 0);
+  let pages = 0;
   let done = 0;
   const results = new Map();
-  const report = (label) => onProgress && onProgress({ done, total: jobs.length, label });
+  const report = (label) => onProgress && onProgress({
+    done: pages, total: totalPages, label, jobsDone: done, jobs: jobs.length,
+    // 預估（最壞情況，沒有快取時）：依權重預算算出大約要幾分鐘
+    etaMin: (Math.max(0, totalWeight - (totalWeight * pages) / Math.max(1, totalPages)) - (client.budget ? client.budget[market] : Infinity)) / (client.budget ? client.budget[market] : Infinity),
+  });
+  const prevStatus = client.onStatus;
+  if (onStatus) client.onStatus = onStatus;
   report('準備下載');
 
   await Promise.all(jobs.map(async (job) => {
@@ -351,7 +420,7 @@ export async function loadMarketData(client, store, { market, symbols, baseTf, t
         const s = windowStart - WARMUP_BARS * ms;
         const keys = job.kind === 'mark' ? MK : KL;
         data = await cachedSeries(store, `${market}|${job.symbol}|${job.tf}|${job.kind}`, s, endTime - 1, ms, keys,
-          (a, b) => client.klines(market, job.symbol, job.tf, a, b, { signal, kind: job.kind, now }));
+          (a, b) => client.klines(market, job.symbol, job.tf, a, b, { signal, kind: job.kind, now, onPage: () => { job.got = (job.got || 0) + 1; if (job.got <= job.est) { pages++; report(`${job.symbol} ${job.tf}${job.kind === 'mark' ? ' 標記價格' : ''}`); } } }));
       }
       results.set(id, data);
     } catch (e) {
@@ -364,8 +433,9 @@ export async function loadMarketData(client, store, { market, symbols, baseTf, t
       }
     }
     done++;
+    pages += Math.max(0, job.est - (job.got || 0)); // 快取命中或實際頁數比估計少：補滿
     report(`${job.symbol}`);
-  }));
+  })).finally(() => { client.onStatus = prevStatus; });
 
   const out = symbols.map((symbol) => {
     const klines = {};

@@ -14,6 +14,8 @@ import { diagnoseStrategy, diagnoseSearch } from '../core/diagnose.js';
 import { runRobustness, ROBUST_DEFAULTS } from '../core/robust.js';
 import { regimeOverview, regimeMultiTf, tradesByRegime, validateRegimeParams, REGIME_DEFAULTS, REGIME_LABEL } from '../core/regime.js';
 import { scanEdges } from '../core/edgescan.js';
+import { ReplaySession, replayStart } from '../core/replay.js';
+import { createReplayUI } from './replay-ui.js';
 import { fmtMoney, fmtPct } from './format.js';
 import { initTutorial } from './tutorial.js';
 import { createLibrary, downloadText, toast } from './library-ui.js';
@@ -26,6 +28,7 @@ const TW_FALLBACK = [['2330', '台積電'], ['2317', '鴻海'], ['2454', '聯發
 const MAX_DAYS = { '5m': 365, '15m': 730, '1h': 1095, '4h': 1095, '1d': 1095 };
 
 let library;
+let replayUI = null;
 const state = {
   market: 'perp',
   symbols: ['BTCUSDT', 'ETHUSDT'],
@@ -105,7 +108,9 @@ function setBusy(b, cancellable = false) {
   $('btn-manual').disabled = b;
   $('btn-wf').disabled = b;
   $('btn-demo').disabled = b;
+  for (const id of ['btn-regime', 'btn-scan', 'btn-replay']) $(id).disabled = b;
   $('btn-cancel').hidden = !(b && cancellable);
+  $('btn-cancel-load').hidden = !(b && cancellable) || state.tab === 'search';
 }
 const symOf = (s) => s.replace(/USDT$/, '');
 
@@ -542,10 +547,25 @@ async function ensureData(tfSet) {
     ds = buildTwDataset({ windowStart: raw.windowStart, symbols: raw.symbols });
     ds.warnings.push(...raw.warnings);
   } else {
+    let last = null;
+    let waitUntil = 0;
+    let waitMsg = '';
     const raw = await loadMarketData(client, store, {
       market: state.market, symbols: state.symbols, baseTf: state.baseTf, tfs: [...tfs], days: state.days,
       useMark: $('useMark').checked, signal: state.abort && state.abort.signal,
-      onProgress: (p) => setProgress(prog, p.done, p.total, `下載中 ${p.done}／${p.total}　${p.label || ''}`),
+      onProgress: (p) => {
+        last = p;
+        const eta = p.etaMin > 0.8 ? `　首次下載預估還要約 ${Math.ceil(p.etaMin)} 分鐘（之後會用瀏覽器快取）` : '';
+        const wait = waitUntil > Date.now() ? `　${waitMsg}` : '';
+        setProgress(prog, p.done, p.total, `下載中 ${p.done}／約 ${p.total} 頁　${p.label || ''}${eta}${wait}`);
+      },
+      onStatus: (s) => {
+        waitUntil = Date.now() + s.waitMs;
+        waitMsg = s.kind === 'rate'
+          ? `⏳ 幣安暫時限流，約 ${Math.ceil(s.waitMs / 1000)} 秒後自動繼續（已下載的部分會保留，不用重按）`
+          : `⏳ 為避免被幣安限流，放慢速度中（約 ${Math.ceil(s.waitMs / 1000)} 秒）`;
+        setProgress(prog, last ? last.done : 0, last ? last.total : 1, `下載中 ${last ? last.done : 0}／約 ${last ? last.total : '?'} 頁　${waitMsg}`);
+      },
     });
     setProgress(prog, 1, 1, '整理資料中…');
     ds = buildDataset({ market: state.market, baseTf: state.baseTf, windowStart: raw.windowStart, endTime: raw.endTime, symbols: raw.symbols });
@@ -741,7 +761,8 @@ async function cancelRun() {
 
 // ---------------- 結果顯示 ----------------
 function showResultShell() {
-  $('r-wf').hidden = true; $('r-study').hidden = true;
+  $('r-wf').hidden = true; $('r-study').hidden = true; $('r-replay').hidden = true;
+  if (replayUI) replayUI.stop();
   $('result-empty').hidden = true;
   $('result-body').hidden = false;
 }
@@ -862,6 +883,46 @@ function buildTab(name) {
 }
 
 // ---------------- 市場研究 ----------------
+// ---------------- 模擬下單 ----------------
+function renderReplayPane() {
+  const sel = $('rp-symbol');
+  const cur = sel.value;
+  const list = state.allSymbols[state.market] || [];
+  sel.innerHTML = state.symbols.map((sym) => { const f = list.find((x) => x.symbol === sym); return `<option value="${esc(sym)}" ${sym === cur ? 'selected' : ''}>${esc(isTw() && f ? `${sym} ${f.base}` : sym)}</option>`; }).join('');
+  for (const o of $('rp-offset').options) o.disabled = isTw() && o.value !== 'random' && ['12h', '1d', '3d'].includes(o.value);
+  if ($('rp-offset').selectedOptions[0] && $('rp-offset').selectedOptions[0].disabled) $('rp-offset').value = '7d';
+}
+async function startReplay() {
+  showError('');
+  const sym = $('rp-symbol').value;
+  const offset = $('rp-offset').value;
+  const capital = Number($('rp-capital').value);
+  if (!sym) { showError(isTw() ? '請先在步驟 1 選擇股票' : '請先在步驟 1 選擇幣種'); return; }
+  if (!(capital >= 10)) { showError('模擬資金至少 10'); return; }
+  state.abort = new AbortController();
+  setBusy(true, true);
+  try {
+    const d = await ensureData(new Set([state.baseTf]));
+    const ds = d.ds;
+    const si = ds.symbols.findIndex((S) => S.symbol === sym);
+    if (si < 0) throw new Error('找不到這個標的的資料，請重新載入');
+    const start = replayStart(ds, si, offset);
+    const session = new ReplaySession({ ds, si, start, capital, costs: readCosts() });
+    showResultShell();
+    state.view = null; state.searchResult = null; state.wf = null;
+    destroyAll();
+    for (const id of ['r-champions', 'r-verdict', 'r-compare', 'r-symbols', 'r-diag', 'r-actions']) $(id).hidden = true;
+    document.querySelector('.card.charts').hidden = true;
+    $('r-title').innerHTML = `<div><h2>模擬下單（K 線回放）</h2><div class="muted small">${costsNote(readCosts())}　${marketName()}　執行週期 ${TF_LABEL[ds.baseTf]}</div></div>`;
+    $('r-replay').hidden = false;
+    if (!replayUI) replayUI = createReplayUI({ el: $('r-replay'), toast, onAgain: startReplay });
+    replayUI.mount(session, { random: offset === 'random' });
+  } catch (e) {
+    if (e.kind !== 'abort') showError(e.message || String(e));
+    $('load-progress').hidden = true;
+  } finally { setBusy(false); }
+}
+
 function readRegimeParams() {
   const p = { period: Math.floor(Number($('st-period').value)), trend: Number($('st-trend').value), range: Number($('st-range').value) };
   validateRegimeParams(p);
@@ -905,7 +966,7 @@ async function runScan() {
   if (!horizons.length) { showError('持有期至少要勾選一個'); return; }
   state.abort = new AbortController();
   setBusy(true, true);
-  const prog = $('search-progress');
+  const prog = $('load-progress');
   try {
     const d = await ensureData(new Set([state.baseTf]));
     const ds = d.ds;
@@ -1058,7 +1119,8 @@ function bind() {
   document.querySelectorAll('[data-tab]').forEach((b) => b.addEventListener('click', () => {
     state.tab = b.dataset.tab;
     document.querySelectorAll('#step2 > .tabs .tab').forEach((x) => { const on = x === b; x.classList.toggle('active', on); x.setAttribute('aria-selected', String(on)); });
-    $('pane-search').hidden = state.tab !== 'search'; $('pane-manual').hidden = state.tab !== 'manual'; $('pane-study').hidden = state.tab !== 'study';
+    $('pane-search').hidden = state.tab !== 'search'; $('pane-manual').hidden = state.tab !== 'manual'; $('pane-study').hidden = state.tab !== 'study'; $('pane-replay').hidden = state.tab !== 'replay';
+    if (state.tab === 'replay') renderReplayPane();
   }));
 
   $('s-unit').addEventListener('change', () => {
@@ -1085,9 +1147,11 @@ function bind() {
   $('btn-wf').addEventListener('click', runWalk);
   $('btn-manual').addEventListener('click', runManual);
   $('btn-cancel').addEventListener('click', cancelRun);
+  $('btn-cancel-load').addEventListener('click', cancelRun);
   $('btn-demo').addEventListener('click', runDemo);
   $('btn-regime').addEventListener('click', runRegimeStudy);
   $('btn-scan').addEventListener('click', runScan);
+  $('btn-replay').addEventListener('click', startReplay);
   checkboxGroup($('st-h'), [1, 4, 12, 24, 48], [1, 4, 12, 24, 48], 'st-h');
   $('r-study').addEventListener('click', (e) => {
     const b = e.target.closest('[data-scan-build]');

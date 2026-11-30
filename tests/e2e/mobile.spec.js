@@ -32,12 +32,26 @@ test('手機：新手篇不橫向捲動、可翻到最後一頁並關閉', async
   await page.locator('#btn-tutorial').click();
   const dlg = page.getByTestId('tutorial');
   await expect(dlg).toBeVisible();
-  for (let i = 0; i < 10; i++) {
+  for (let i = 0; i < 11; i++) {
     const over = await page.evaluate(() => { const b = document.querySelector('.tut-panel'); return b.scrollWidth - b.clientWidth; });
     expect(over).toBeLessThanOrEqual(1);
-    if (i < 10) await dlg.locator('.tut-next').click();
+    if (i < 11) await dlg.locator('.tut-next').click();
   }
   await expect(dlg).toContainText('注意事項（請務必看）');
   await dlg.locator('[data-tut-close]').click();
   await expect(dlg).toBeHidden();
+});
+
+test('手機：模擬下單畫面不橫向捲動，可下單與播放', async ({ page }) => {
+  await page.goto('/index.html');
+  await page.locator('#tab-replay').click();
+  await page.locator('#btn-replay').click();
+  const box = page.getByTestId('replay');
+  await expect(box).toBeVisible({ timeout: 60000 });
+  const over = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+  expect(over).toBeLessThanOrEqual(1);
+  await box.locator('#rp-margin').fill('50');
+  await box.locator('[data-rp="place"]').click();
+  await box.locator('[data-rp="step"][data-n="1"]').click();
+  await expect(box.getByTestId('rp-stats')).toBeVisible();
 });

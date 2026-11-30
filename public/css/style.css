@@ -330,3 +330,13 @@ body.tut-open { overflow: hidden; }
 .tut-sub { margin: 14px 0 4px; font-size: 14.5px; }
 .robust-svg { width: 100%; max-width: 560px; height: auto; display: block; background: var(--panel-2); border-radius: 8px; }
 .robust-hists { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; margin: 10px 0; }
+
+/* ---- 模擬下單 ---- */
+.rp-head h2 { margin: 0 0 4px; }
+.rp-controls { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; }
+.rp-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.card-lite { border: 1px solid var(--border); background: var(--panel-2); border-radius: 10px; padding: 12px; min-width: 0; }
+.rp-row { display: flex; justify-content: space-between; gap: 8px; padding: 3px 0; font-size: 14px; }
+.rp-row.big { font-size: 16px; padding: 6px 0; }
+.rp-pos { margin-bottom: 10px; }
+@media (max-width: 700px) { .rp-grid { grid-template-columns: 1fr; } }
