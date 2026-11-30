@@ -55,3 +55,16 @@ test('手機：模擬下單畫面不橫向捲動，可下單與播放', async ({
   await box.locator('[data-rp="step"][data-n="1"]').click();
   await expect(box.getByTestId('rp-stats')).toBeVisible();
 });
+
+test('手機：對戰 AI 畫面不橫向捲動', async ({ page }) => {
+  await page.goto('/index.html');
+  await page.locator('#tab-arena').click();
+  await page.selectOption('#ar-offset', '12h');
+  await page.locator('#btn-arena').click();
+  const box = page.getByTestId('arena');
+  await expect(box.getByTestId('arena-board')).toBeVisible({ timeout: 60000 });
+  await box.locator('[data-rp="reveal"]').click();
+  await expect(box.getByTestId('arena-final')).toBeVisible();
+  const over = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+  expect(over).toBeLessThanOrEqual(1);
+});

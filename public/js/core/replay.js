@@ -37,19 +37,20 @@ export class ReplaySession {
    * @param {{ds:object, si:number, start:number, capital:number, costs:object}} o
    *   start＝目前看得到的最後一根（已收盤）；下單在下一根開盤成交
    */
-  constructor({ ds, si, start, capital, costs }) {
+  constructor({ ds, si, start, capital, costs, end }) {
     this.ds = ds;
     this.si = si;
     this.S = ds.symbols[si];
     this.cursor = start;
     this.start = start;
-    this.end = this.S.last;
+    this.end = Number.isFinite(end) ? Math.max(start, Math.min(this.S.last, end)) : this.S.last; // 對戰模式可限制回合長度
     this.capital = capital;
     this.cash = capital; // 已實現淨值
     this.costs = costs;
     this.pending = null; // 已下單、等下一根開盤成交
     this.pos = null; // 持倉中 {k, order, cfg, closeAt}
     this.trades = [];
+    this.eq = [capital]; // 每播放一根後的淨值（第 0 個是起點），畫淨值賽跑圖用
   }
 
   get market() { return this.ds.market; }
@@ -121,6 +122,7 @@ export class ReplaySession {
   /** 下單：以「下一根開盤價」成交（和回測相同，不能用已經看到的收盤價成交） */
   place(order) {
     const o = { dir: order.dir, margin: Number(order.margin), lev: Number(order.lev) || 1, sl: Number(order.sl) || 0, tp: Number(order.tp) || 0 };
+    if (order.note) o.note = String(order.note);
     const err = this.validate(o);
     if (err) throw new Error(err);
     this.pending = { ...o, placedAt: this.cursor };
@@ -157,10 +159,12 @@ export class ReplaySession {
         if (!r) { // 買不起（台股整股）或漲停鎖死
           this.pos = null;
           this.lastEvent = { kind: 'reject', text: '沒有成交（金額不夠買 1 股，或開盤漲停鎖死）' };
+          this.eq.push(this.cash);
           if (stopOnExit) break;
           continue;
         }
       }
+      let openNet = 0;
       if (this.pos) {
         const r = this.evalPos();
         if (r.trade.reason !== 'end' || this.done) {
@@ -169,11 +173,22 @@ export class ReplaySession {
           this.trades.push(t);
           this.pos = null;
           this.lastEvent = { kind: 'exit', trade: t };
+          this.eq.push(this.cash);
           if (stopOnExit) break;
+          continue;
         }
+        openNet = r.net;
       }
+      this.eq.push(this.cash + openNet);
     }
     return moved;
+  }
+
+  /** 到目前為止的最大回撤（以每根收盤後的淨值計） */
+  maxDrawdown() {
+    let peak = -Infinity; let mdd = 0;
+    for (const e of this.eq) { peak = Math.max(peak, e); if (peak > 0) mdd = Math.max(mdd, 1 - e / peak); }
+    return mdd;
   }
 
   /** 直接揭曉：一路播放到資料結束（持倉會在停損停利觸發時出場，否則以最後一根收盤結算） */

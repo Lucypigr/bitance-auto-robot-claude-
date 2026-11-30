@@ -6,6 +6,7 @@ import { REASON_REPLAY } from '../core/replay.js';
 import { TF_LABEL, TF_MS, TIMEFRAMES, tfIndex } from '../core/util.js';
 import * as I from '../core/indicators.js';
 import { reviewTrade, reviewSession } from '../core/review.js';
+import { saveGame, loadRecord, summarizeRecord } from '../core/arena.js';
 
 const VIEW_KEY = 'bt.replay.view';
 export const INDICATORS = [
@@ -136,6 +137,9 @@ export function createReplayUI({ el, toast, onAgain }) {
   let view = loadView();
   let form = { margin: null, lev: 1, sl: 0, tp: 0 };
   let panelKind = '';
+  let arena = null; // 對戰 AI 模式
+  let recorded = false;
+  const ARENA_COLORS = { you: '#2563eb', trend: '#16a34a', revert: '#db2777', breakout: '#f59e0b', hold: '#64748b', monkey: '#8b5cf6' };
   let reviewIdx = null; // 正在看第幾筆交易的回顧
   let reviewCache = {};
 
@@ -148,6 +152,8 @@ export function createReplayUI({ el, toast, onAgain }) {
     stop();
     s = session;
     opts = o;
+    arena = o.arena || null;
+    recorded = false;
     dir = 'long';
     form = { margin: Math.min(100, Math.floor(session.cash)), lev: 1, sl: 0, tp: 0 };
     view.tf = session.ds.baseTf;
@@ -162,13 +168,14 @@ export function createReplayUI({ el, toast, onAgain }) {
 
   function shell() {
     const ds = s.ds;
-    el.innerHTML = `<div class="rp-head"><h2>🎮 模擬下單：${esc(s.S.symbol)}${s.S.name ? ' ' + esc(s.S.name) : ''}</h2><div class="muted small" data-testid="rp-time" id="rp-time"></div></div>
+    el.innerHTML = `<div class="rp-head"><h2>${arena ? '🏆 對戰 AI' : '🎮 模擬下單'}：${esc(s.S.symbol)}${s.S.name ? ' ' + esc(s.S.name) : ''}</h2><div class="muted small" data-testid="rp-time" id="rp-time"></div></div>
       <div class="rp-toolbar" data-testid="rp-toolbar">
         <div class="rp-tfs" role="radiogroup" aria-label="K 線週期">${tfOptions().map((tf) => `<button type="button" class="btn small" data-rp-tf="${tf}" role="radio" aria-checked="${tf === view.tf}">${TF_LABEL[tf]}</button>`).join('')}</div>
         <details class="rp-indbox" open><summary>指標（勾選疊加，會記住）</summary>
           <div class="rp-inds"><span class="muted small">主圖：</span>${INDICATORS.filter((x) => x.kind === 'overlay').map((x) => `<label class="check"><input type="checkbox" data-rp-ind="${x.key}" ${view.ind[x.key] ? 'checked' : ''}> <span data-term="${x.term}">${esc(x.label)}</span></label>`).join('')}</div>
           <div class="rp-inds"><span class="muted small">副圖：</span>${INDICATORS.filter((x) => x.kind === 'pane').map((x) => `<label class="check"><input type="checkbox" data-rp-ind="${x.key}" ${view.ind[x.key] ? 'checked' : ''}> <span data-term="${x.term}">${esc(x.label)}</span></label>`).join('')}</div>
         </details>
+        ${arena ? `<label class="check small"><input type="checkbox" data-rp-aimarks ${view.aiMarks ? 'checked' : ''}> 在 K 線上標出 AI 的買賣點</label>` : ''}
       </div>
       <div id="rp-chart" class="rp-chart"></div>
       <div class="muted small" id="rp-chartnote"></div>
@@ -177,6 +184,7 @@ export function createReplayUI({ el, toast, onAgain }) {
         <div class="card-lite" id="rp-order"></div>
         <div class="card-lite rp-stats" data-testid="rp-stats" id="rp-stats"></div>
       </div>
+      ${arena ? '<div id="rp-arena" class="rp-arena"></div>' : ''}
       <div id="rp-final"></div>
       <div id="rp-review"></div>
       <div id="rp-summary"></div>
@@ -205,6 +213,15 @@ export function createReplayUI({ el, toast, onAgain }) {
       if (st.open.slPrice) priceLines.push({ price: st.open.slPrice, color: dn, title: '停損' });
       if (st.open.tpPrice) priceLines.push({ price: st.open.tpPrice, color: up, title: '停利' });
       if (st.open.liqPrice > 0 && st.open.lev > 1) priceLines.push({ price: st.open.liqPrice, color: '#a855f7', title: '強平' });
+    }
+    if (arena && view.aiMarks) {
+      for (const b of arena.bots) {
+        const tag = b.def.name.slice(-1);
+        const col = ARENA_COLORS[b.def.key] || '#888';
+        const list = b.sess.trades.map((t) => ({ i: t.entryIdx, d: t.dir }));
+        if (b.sess.pos) list.push({ i: b.sess.pos.k, d: b.sess.pos.order.dir === 'long' ? 1 : -1 });
+        for (const x of list) markers.push({ time: bt(x.i), position: x.d > 0 ? 'belowBar' : 'aboveBar', color: col, shape: x.d > 0 ? 'arrowUp' : 'arrowDown', text: `${tag}${x.d > 0 ? '多' : '空'}` });
+      }
     }
     markers.sort((a, b) => a.time - b.time);
     if (!chart) chart = tradingChart(el.querySelector('#rp-chart'));
@@ -265,6 +282,7 @@ export function createReplayUI({ el, toast, onAgain }) {
 
   /** 每次播放或下單後更新畫面（不重畫工具列與圖表容器，保留縮放位置與輸入中的數字） */
   function update() {
+    if (arena) arena.sync();
     const st = s.status();
     const ds = s.ds;
     el.querySelector('#rp-time').innerHTML = `目前：<b>${esc(timeLabel(st))}</b>　收盤價 <b>${fmtPrice(st.price)}</b>　${st.barsLeft > 0 ? `之後還有 ${st.barsLeft} 根可以播放（以 ${TF_LABEL[ds.baseTf]} 計）` : '<b>已經播放到最新一根</b>'}`;
@@ -292,6 +310,7 @@ export function createReplayUI({ el, toast, onAgain }) {
       <td class="${signClass(t.pnl)}">${fmtMoney(t.pnl, 2, true)}</td><td class="${signClass(t.pnl)}">${fmtPct(t.pnl / t.margin, 1, true)}</td>
       <td><button type="button" class="btn small" data-rp-review="${s.trades.length - 1 - i}">${qualityBadge(s.trades.length - 1 - i)}</button></td></tr>`).join('') || '<tr><td colspan="10" class="muted">還沒有平倉的交易</td></tr>';
     renderReview(st);
+    if (arena) renderArena(st);
     drawChart(st);
     if (kind === 'form') preview();
   }
@@ -342,6 +361,63 @@ export function createReplayUI({ el, toast, onAgain }) {
     </details>`;
   }
 
+  /** 淨值賽跑圖（SVG，不顯示日期，隨機模式也不會洩漏時間） */
+  function raceSvg(rows) {
+    const total = Math.max(1, s.end - s.start);
+    let lo = s.capital; let hi = s.capital;
+    for (const r of rows) for (const e of r.eq) { if (e < lo) lo = e; if (e > hi) hi = e; }
+    const pad = (hi - lo) * 0.08 || s.capital * 0.01;
+    lo -= pad; hi += pad;
+    const W = 600; const H = 180;
+    const X = (k) => (k / total) * W; const Y = (e) => H - ((e - lo) / (hi - lo)) * H;
+    const line = (r) => `<polyline fill="none" stroke="${ARENA_COLORS[r.key] || '#888'}" stroke-width="${r.isUser ? 3 : 1.6}" vector-effect="non-scaling-stroke" points="${r.eq.map((e, k) => `${X(k).toFixed(1)},${Y(e).toFixed(1)}`).join(' ')}"/>`;
+    const order = rows.slice().sort((a, b) => (a.isUser ? 1 : 0) - (b.isUser ? 1 : 0)); // 你的線畫在最上面
+    return `<svg class="race" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="淨值賽跑圖">
+      <line x1="0" x2="${W}" y1="${Y(s.capital).toFixed(1)}" y2="${Y(s.capital).toFixed(1)}" stroke="currentColor" stroke-opacity=".35" stroke-dasharray="4 4" vector-effect="non-scaling-stroke"/>
+      ${order.map(line).join('')}</svg>
+      <div class="race-legend">${rows.map((r) => `<span><i style="background:${ARENA_COLORS[r.key] || '#888'}"></i>${r.avatar} ${esc(r.name)}</span>`).join('')}<span class="muted">虛線＝起始資金；橫軸＝第幾根（共 ${total} 根）</span></div>`;
+  }
+
+  function renderArena(st) {
+    const box = el.querySelector('#rp-arena');
+    const rows = arena.standings();
+    const me = rows.find((r) => r.isUser);
+    const medal = (k) => ['🥇', '🥈', '🥉'][k - 1] || `${k}`;
+    const now = (r) => (r.pos ? `<span class="${r.pos.dir > 0 ? 'pos' : 'neg'}">${r.pos.dir > 0 ? '多' : '空'} ${r.pos.lev}×</span> <span class="${signClass(r.pos.pnl)}">${fmtMoney(r.pos.pnl, 2, true)}</span>` : r.pending ? '掛單中' : '<span class="muted">空手</span>');
+    const feed = arena.feed.map((e, k) => ({ ...e, k })).sort((a, b) => b.bar - a.bar || b.k - a.k).slice(0, 8);
+    let final = '';
+    if (s.done) {
+      const top = rows[0];
+      const hold = rows.find((r) => r.key === 'hold');
+      const monkey = rows.find((r) => r.key === 'monkey');
+      if (!recorded) { recorded = true; saveGame({ rank: me.rank, n: rows.length, ret: me.ret, beatHold: hold ? me.equity > hold.equity : null, sym: s.S.symbol }); }
+      const rec = summarizeRecord(loadRecord());
+      const lines = [];
+      if (hold) lines.push(me.equity > hold.equity ? `你比「什麼都不做、一直抱著」的抱緊阿婆多賺 ${fmtPct(me.ret - hold.ret, 2)}：主動交易這局有加分。` : `你輸給「什麼都不做、一直抱著」的抱緊阿婆 ${fmtPct(hold.ret - me.ret, 2)}：這局主動交易反而扣分（成本與進出時機）。`);
+      if (monkey && me.equity < monkey.equity) lines.push('你輸給了亂丟銅板的猴子：短時間內運氣影響很大，也可能是進出場有可以改進的地方（看上方的交易回顧）。');
+      if (!me.trades) lines.push('你這局沒有交易：空手不會虧，但也沒有機會贏過有賺錢的 AI。');
+      final = `<div class="note ${me.rank === 1 ? 'good' : 'info'}" data-testid="arena-final">
+        <div class="arena-win">${me.rank === 1 ? `🎉 <b>你贏了！</b>${rows.length} 位選手中第 1 名` : `冠軍是 <b>${top.avatar} ${esc(top.name)}</b>（${fmtPct(top.ret, 2, true)}）；你是第 <b>${me.rank}</b> 名（${fmtPct(me.ret, 2, true)}）`}</div>
+        ${lines.map((x) => `<div>• ${esc(x)}</div>`).join('')}
+        ${rec ? `<div class="muted small" data-testid="arena-record">你的戰績（存在這台瀏覽器）：共 ${rec.n} 場，第 1 名 ${rec.firsts} 次，平均第 ${rec.avgRank.toFixed(1)} 名${rec.holdGames ? `；贏過買進持有 ${rec.beatHold}／${rec.holdGames} 場` : ''}。</div>` : ''}
+        <div class="muted small">AI 選手是固定規則，不是會預測未來的神；一場的勝負有很大的運氣成分，多比幾場、看平均名次才準。</div>
+      </div>`;
+    }
+    box.innerHTML = `${final}<div class="card-lite" data-testid="arena-board">
+      <div class="rp-review-head"><b>🏆 即時排名</b><span class="muted small">第 ${st.barsPlayed}／${s.end - s.start} 根；每位選手都從 ${fmtMoney(s.capital)} ${C()} 開始，成本與成交規則相同</span></div>
+      <div class="tbl-wrap"><table class="tbl arena-tbl"><thead><tr><th>名次</th><th class="arena-name">選手</th><th>淨值</th><th>報酬</th><th>筆數</th><th>勝率</th><th>${term('drawdown', '最大回撤')}</th><th>目前</th></tr></thead><tbody>
+      ${rows.map((r) => `<tr class="${r.isUser ? 'me' : ''}" data-arena-row="${r.key}"><td>${medal(r.rank)}</td><td class="arena-name"><b>${r.avatar} ${esc(r.name)}</b>${r.style ? `<div class="muted small">${esc(r.style)}</div>` : ''}</td>
+        <td>${fmtMoney(r.equity)}</td><td class="${signClass(r.ret)}">${fmtPct(r.ret, 2, true)}</td><td>${r.trades}</td><td>${r.trades ? fmtPct(r.winRate, 0) : '—'}</td><td>${fmtPct(r.mdd, 1)}</td><td>${now(r)}</td></tr>`).join('')}
+      </tbody></table></div>
+      ${raceSvg(rows)}
+    </div>
+    <div class="card-lite" data-testid="arena-feed"><b>🤖 AI 動態</b>（每根 K 線收盤後決定，下一根開盤成交，和你一樣）
+      <ul class="rv-list">${feed.length ? feed.map((e) => `<li class="rv-${e.level === 'bad' ? 'bad' : e.level === 'good' ? 'good' : 'info'}"><span class="rv-ic">${e.avatar}</span><span><span class="muted small">${e.bar ? `第 ${e.bar} 根` : '開賽時'}</span> <b>${esc(e.name)}</b>：${esc(e.text)}</span></li>`).join('') : '<li class="rv-info"><span class="rv-ic">•</span><span class="muted">AI 還在觀察行情，還沒有出手。</span></li>'}</ul>
+      <details><summary class="small">AI 選手是怎麼交易的？</summary><ul class="rv-list">${arena.bots.map((b) => `<li class="rv-info"><span class="rv-ic">${b.def.avatar}</span><span><b>${esc(b.def.name)}</b>：${esc(b.def.desc)}</span></li>`).join('')}</ul></details>
+    </div>`;
+    decorate(box);
+  }
+
   function afterStep() {
     const ev = s.lastEvent;
     s.lastEvent = null;
@@ -375,6 +451,7 @@ export function createReplayUI({ el, toast, onAgain }) {
     } catch (err) { toast(err.message); }
   });
   el.addEventListener('change', (e) => {
+    if (e.target.matches && e.target.matches('[data-rp-aimarks]')) { view.aiMarks = e.target.checked; update(); return; }
     const k = e.target.dataset && e.target.dataset.rpInd;
     if (k && s) { view.ind[k] = e.target.checked; saveView(view); update(); }
   });
